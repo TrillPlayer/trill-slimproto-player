@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: LGPL-2.1-only
+//! A SlimProto PCM player with an injectable audio output and clock.
+//!
+//! The device backend accepts interleaved signed 32-bit PCM. Reporting the
+//! number of frames still queued lets the engine measure playback at the
+//! output rather than at the network reader or write cursor.
+
+mod control;
+mod decode;
+mod network;
+mod rate;
+mod stream;
+mod wire;
+
+pub use network::Route;
+pub use wire::Format;
+
+use std::collections::VecDeque;
+use std::io;
+use std::hash::{BuildHasher, RandomState};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use control::Link;
+use network::Adaptive;
+use stream::{Part, Stream};
+use wire::{Start, fixed};
+
+pub trait Output {
+    /// Open or reset the device for the format's sample rate and channels. The
+    /// input to `write` is always native-endian i32, regardless of wire width.
+    fn configure(&mut self, format: Format) -> io::Result<()>;
+    /// Submit some whole frames without waiting for the device to play them.
+    fn write(&mut self, samples: &[i32]) -> io::Result<usize>;
+    /// Count submitted frames that have yet to reach the device's output.
+    fn queued_frames(&mut self) -> io::Result<usize>;
+    /// Number of frames the device can accept on this iteration. Backends
+    /// without a writable-size query use a short window of queued audio.
+    fn writable_frames(&mut self, format: Format, queued: usize) -> io::Result<usize> {
+        Ok(((format.rate / 40) as usize).saturating_sub(queued))
+    }
+    /// Discard queued sound and return the device to an empty state.
+    fn clear(&mut self) -> io::Result<()>;
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub server: SocketAddr,
+    pub address: [u8; 6],
+    pub name: String,
+    /// The operating system owns the listening volume on this device.
+    pub local_volume: bool,
+    /// The server sets the volume, but the host application applies it (to a
+    /// TV's or amplifier's own volume), so the samples stay at full level.
+    pub host_volume: bool,
+}
+
+/// Run the player on a fixed server address, including reconnection to Trill.
+pub fn play(config: &Config, output: &mut impl Output, stop: &AtomicBool) -> io::Result<()> {
+    play_on_route(config, output, stop, &Route::new(config.server))
+}
+
+/// Run the player while the host application updates the active network route.
+pub fn play_on_route(config: &Config, output: &mut impl Output, stop: &AtomicBool, route: &Route) -> io::Result<()> {
+    if config.name.is_empty() || config.name.len() > 63 || config.name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "player name must be 1–63 bytes without control characters",
+        ));
+    }
+    let session = RandomState::new().hash_one(config.address);
+    let mut link = Link::open(route, config, session)?;
+    let mut engine = Engine::new(output, route.clone());
+    let result = engine.run(&mut link, config, stop, session);
+    let cleared = engine.output.clear();
+    result.and(cleared)
+}
+
+struct Track {
+    id: u64,
+    input: Stream,
+    format: Format,
+    samples: PcmBuffer,
+    threshold: usize,
+    /// For compressed audio: the start threshold in time, set in frames once
+    /// the decoder knows the sample rate.
+    threshold_ms: u32,
+    compressed: bool,
+    /// Frames decoded so far, to work out compressed audio's bitrate.
+    decoded: u64,
+    received: u64,
+    cursor: u64,
+    rendered: u64,
+    step: u64,
+    sync: bool,
+    sync_skip_ms: u32,
+    opened: bool,
+    ended: bool,
+    ready_announced: bool,
+    next_announced: bool,
+    gain: f64,
+    generation: Option<u32>,
+    failures: u32,
+}
+
+impl Track {
+    fn open(id: u64, start: Start, route: Route) -> io::Result<Self> {
+        let format = start.format;
+        let threshold = start.threshold_frames;
+        let threshold_ms = start.threshold_ms;
+        let compressed = start.codec != wire::Codec::Pcm;
+        let gain = start.gain;
+        let generation = start.generation;
+        Ok(Self {
+            id,
+            input: Stream::open(start, route)?,
+            format,
+            samples: PcmBuffer::default(),
+            threshold,
+            threshold_ms,
+            compressed,
+            decoded: 0,
+            received: 0,
+            cursor: 0,
+            rendered: 0,
+            step: rate::UNIT,
+            sync: false,
+            sync_skip_ms: 0,
+            opened: false,
+            ended: false,
+            ready_announced: false,
+            next_announced: false,
+            gain,
+            generation,
+            failures: 0,
+        })
+    }
+
+    fn channels(&self) -> usize {
+        usize::from(self.format.channels)
+    }
+
+    fn frames(&self) -> usize {
+        self.samples.len / self.channels()
+    }
+
+    fn ready(&self) -> bool {
+        self.frames() >= self.threshold || (self.ended && self.frames() > 0)
+    }
+
+    /// The audio's rate on the wire, in kbit/s.
+    fn wire_kbps(&self) -> u32 {
+        let rate = u64::from(self.format.rate);
+        if !self.compressed {
+            return (rate * self.format.frame_bytes() as u64 * 8 / 1000) as u32;
+        }
+        // Until a second has been decoded, assume a high bitrate.
+        if self.decoded < rate || rate == 0 {
+            return 320;
+        }
+        (self.received * 8 * rate / self.decoded / 1000).clamp(32, 1500) as u32
+    }
+
+    fn buffered_ms(&self) -> u32 {
+        (self.frames() as u64 * 1000 / u64::from(self.format.rate)) as u32
+    }
+
+    fn fill(&mut self, seconds: u16) -> io::Result<()> {
+        let wire_capacity = wire::BUFFER_BYTES / self.format.frame_bytes();
+        let adaptive = self.input.transfer.resumable.load(Ordering::Relaxed);
+        let capacity = if adaptive { wire_capacity.max(seconds as usize * self.format.rate as usize) } else { wire_capacity };
+        while self.frames() < capacity && !self.ended {
+            match self.input.parts.try_recv() {
+                Ok(Part::Open) => self.opened = true,
+                Ok(Part::Format(format)) => {
+                    self.format = format;
+                    let wanted = format.rate as usize * self.threshold_ms as usize / 1000;
+                    self.threshold = wanted.min(wire::BUFFER_BYTES / format.frame_bytes()).max(1);
+                    break;
+                }
+                Ok(Part::Audio(samples, bytes)) => {
+                    self.decoded += (samples.len() / self.channels()) as u64;
+                    self.samples.push(samples);
+                    self.received += bytes as u64;
+                }
+                Ok(Part::End) => self.ended = true,
+                Ok(Part::Failed(error)) => return Err(error),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(wire::invalid("PCM input ended without a result"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PcmBuffer {
+    chunks: VecDeque<Vec<i32>>,
+    offset: usize,
+    len: usize,
+}
+
+impl PcmBuffer {
+    fn push(&mut self, samples: Vec<i32>) {
+        self.len += samples.len();
+        self.chunks.push_back(samples);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &i32> {
+        self.chunks.iter().enumerate().flat_map(|(i, chunk)| {
+            &chunk[if i == 0 { self.offset } else { 0 }..]
+        })
+    }
+
+    fn discard(&mut self, mut count: usize) {
+        self.len -= count;
+        while count > 0 {
+            let available = self.chunks.front().expect("buffered audio").len() - self.offset;
+            if count < available {
+                self.offset += count;
+                break;
+            }
+            count -= available;
+            self.chunks.pop_front();
+            self.offset = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    track: u64,
+    start: u64,
+    end: u64,
+    offset: u64,
+    output_offset: u64,
+    generation: Option<u32>,
+    step: u64,
+    rate: u32,
+}
+
+#[derive(Default)]
+struct Timeline {
+    spans: VecDeque<Span>,
+    submitted: u64,
+    presented: u64,
+    track: Option<u64>,
+    elapsed: u32,
+    output_elapsed: u32,
+    generation: Option<u32>,
+}
+
+impl Timeline {
+    fn append(&mut self, track: &Track, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        let end = self.submitted + frames as u64;
+        if let Some(last) = self.spans.back_mut()
+            && last.track == track.id
+            && last.end == self.submitted
+            && last.step == track.step
+            && last.offset + (last.end - last.start) * last.step == track.cursor
+        {
+            last.end = end;
+        } else {
+            self.spans.push_back(Span {
+                track: track.id,
+                start: self.submitted,
+                end,
+                offset: track.cursor,
+                output_offset: track.rendered,
+                generation: track.generation,
+                step: track.step,
+                rate: track.format.rate,
+            });
+        }
+        self.submitted = end;
+    }
+
+    /// Return tracks that have just crossed the output cursor in order.
+    fn present(&mut self, queued: usize) -> Vec<u64> {
+        let presented = self
+            .presented
+            .max(self.submitted.saturating_sub(queued as u64));
+        self.presented = presented;
+        let mut started = Vec::new();
+        while let Some(span) = self.spans.front().copied() {
+            if presented <= span.start {
+                break;
+            }
+            if self.track != Some(span.track) {
+                started.push(span.track);
+                self.track = Some(span.track);
+            }
+            let count = presented.min(span.end) - span.start;
+            self.elapsed = rate::media_ms(span.offset + count * span.step, span.rate);
+            self.output_elapsed = rate::media_ms((span.output_offset + count) * rate::UNIT, span.rate);
+            self.generation = span.generation;
+            if presented < span.end {
+                break;
+            }
+            self.spans.pop_front();
+        }
+        started
+    }
+}
+
+struct Engine<'a, A> {
+    output: &'a mut A,
+    epoch: Instant,
+    next_id: u64,
+    tracks: VecDeque<Track>,
+    timeline: Timeline,
+    format: Option<Format>,
+    start_at: Option<Instant>,
+    hold_until: Option<Instant>,
+    paused: bool,
+    wait_for_deadline: bool,
+    end_since: Option<Instant>,
+    skip_ms: u32,
+    gain: [f64; 2],
+    enabled: bool,
+    scratch: Vec<i32>,
+    adaptive: Adaptive,
+    route: Route,
+    rebuffering: bool,
+    sync_starved: bool,
+    sync_recovery: Option<Instant>,
+}
+
+impl<'a, A: Output> Engine<'a, A> {
+    fn new(output: &'a mut A, route: Route) -> Self {
+        Self {
+            output,
+            epoch: Instant::now(),
+            next_id: 0,
+            tracks: VecDeque::new(),
+            timeline: Timeline::default(),
+            format: None,
+            start_at: None,
+            hold_until: None,
+            paused: false,
+            wait_for_deadline: false,
+            end_since: None,
+            skip_ms: 0,
+            gain: [1.0; 2],
+            enabled: true,
+            scratch: Vec::new(),
+            adaptive: Adaptive::new(Instant::now()),
+            route,
+            rebuffering: false,
+            sync_starved: false,
+            sync_recovery: None,
+        }
+    }
+
+    fn run(&mut self, link: &mut Link, config: &Config, stop: &AtomicBool, session: u64) -> io::Result<()> {
+        let mut heartbeat = Instant::now();
+        let mut lost_since = None;
+        while !stop.load(Ordering::Relaxed) {
+            let seq = self.tracks.front().and_then(|t| t.generation);
+            let handoff = link.poll(&self.route, config, session, seq)?;
+            while let Some((command, data)) = link.message()? {
+                self.message(link, command, &data, config)?;
+            }
+            if link.online() {
+                lost_since = None;
+            } else {
+                let since = *lost_since.get_or_insert_with(Instant::now);
+                let resumable = self.tracks.front().is_some_and(|t| t.input.transfer.resumable.load(Ordering::Relaxed));
+                if !self.tracks.is_empty() && (self.adaptive.max == 0 || !resumable) {
+                    self.clear()?;
+                    link.discard_events();
+                }
+                if since.elapsed() >= Duration::from_secs(u64::from(self.adaptive.max).max(15) + 15) {
+                    return Err(io::Error::new(io::ErrorKind::NotConnected, "Trill did not reconnect"));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if handoff {
+                self.adaptive.update(Instant::now(), true, None, self.paused);
+            }
+            self.tick(link)?;
+            if heartbeat.elapsed() >= Duration::from_secs(1) {
+                self.survey(link);
+                self.status(link, *b"STMt", 0);
+                heartbeat = Instant::now();
+            }
+        }
+        if link.online() {
+            if link.extended {
+                link.send(b"NEND", &[]);
+            }
+            link.send(b"BYE!", &[]);
+        }
+        Ok(())
+    }
+
+    fn jiffies(&self, now: Instant) -> u32 {
+        (now.duration_since(self.epoch).as_millis() as u32).wrapping_add(1)
+    }
+
+    fn status(&self, link: &mut Link, event: [u8; 4], echo: u32) {
+        let (received, buffered) = self.tracks.front().map_or((0, 0), |t| {
+            (t.received, (t.frames() * t.format.frame_bytes()) as u32)
+        });
+        let packet = wire::stat(
+            event,
+            self.jiffies(Instant::now()),
+            self.timeline.elapsed,
+            echo,
+            received,
+            buffered,
+        );
+        link.status(packet);
+        if event == *b"STMs" || event == *b"STMt" && echo != 0 {
+            self.sync_status(link, u8::from(self.sync_starved));
+        }
+    }
+
+    fn sync_status(&self, link: &mut Link, flags: u8) {
+        let Some(seq) = self.timeline.generation.filter(|_| link.extended && link.online()) else { return };
+        let mut payload = [0; 17];
+        for (index, field) in [seq, self.jiffies(Instant::now()), self.timeline.elapsed, self.timeline.output_elapsed].into_iter().enumerate() {
+            payload[index * 4..index * 4 + 4].copy_from_slice(&field.to_be_bytes());
+        }
+        let held = self.paused || self.hold_until.is_some_and(|until| until > Instant::now());
+        payload[16] = flags | if held { 4 } else { 0 };
+        link.send(b"NSYN", &payload);
+    }
+
+    fn survey(&mut self, link: &mut Link) {
+        let mut failures = false;
+        for track in &mut self.tracks {
+            let count = track.input.transfer.failures.load(Ordering::Relaxed);
+            failures |= count != track.failures;
+            track.failures = count;
+        }
+        let current = self.tracks.front();
+        let audio_rate = current.map_or(0, Track::wire_kbps);
+        let throughput = current.map_or(0, |t| t.input.transfer.kbps.load(Ordering::Relaxed));
+        self.adaptive.update(Instant::now(), failures, (throughput > 0).then_some((throughput, audio_rate)), self.paused);
+        let buffered = self.tracks.iter().map(Track::buffered_ms).sum::<u32>();
+        let target = if current.is_some_and(|t| t.input.transfer.resumable.load(Ordering::Relaxed)) {
+            u32::from(self.adaptive.target()) * 1000
+        } else { 0 };
+        // Current audio takes priority over speculative audio at the next boundary.
+        for (index, track) in self.tracks.iter().enumerate() {
+            let rate = track.wire_kbps();
+            let fill = if index == 0 { track.buffered_ms() } else { buffered };
+            track.input.transfer.limit_kbps.store(self.adaptive.limit(rate, fill), Ordering::Relaxed);
+        }
+        if link.extended && link.online() {
+            let limit = current.filter(|_| target > 0 && self.adaptive.max > 0)
+                .map_or(0, |t| t.input.transfer.limit_kbps.load(Ordering::Relaxed));
+            let retry = self.tracks.iter().any(|t| t.input.transfer.retrying.load(Ordering::Relaxed));
+            let mut payload = [0; 17];
+            for (index, field) in [buffered, target, throughput, limit].into_iter().enumerate() {
+                payload[index * 4..index * 4 + 4].copy_from_slice(&field.to_be_bytes());
+            }
+            payload[16] = u8::from(self.rebuffering || !self.paused && current.is_some_and(|t| !t.ready_announced))
+                | (u8::from(retry) << 1) | (u8::from(self.adaptive.target() > 3) << 2);
+            link.send(b"NETW", &payload);
+        }
+    }
+
+    fn message(
+        &mut self,
+        link: &mut Link,
+        command: [u8; 4],
+        data: &[u8],
+        config: &Config,
+    ) -> io::Result<()> {
+        match &command {
+            b"strm" => return self.control(link, data),
+            b"stat" => self.status(link, *b"STMt", 0),
+            b"nset" if data.len() == 5 => {
+                let max = u16::from_be_bytes([data[0], data[1]]);
+                self.adaptive.configure(max, u16::from_be_bytes([data[3], data[4]]));
+                if data[2] != 0 {
+                    link.handshake();
+                }
+            }
+            b"nsyn" if data.len() == 13 => {
+                let seq = fixed(data, 0).unwrap_or(0);
+                if let Some(track) = self.tracks.iter_mut().find(|track| track.generation == Some(seq)) {
+                    let ppm = (fixed(data, 4).unwrap_or(0) as i32).clamp(-50_000, 50_000);
+                    track.step = rate::UNIT.saturating_add_signed(i64::from(ppm));
+                    track.sync_skip_ms = track.sync_skip_ms.max(fixed(data, 8).unwrap_or(0));
+                    track.sync = data[12] != 0;
+                    if self.timeline.generation == Some(seq) && self.sync_recovery.is_some()
+                        && !self.sync_starved
+                    {
+                        self.sync_recovery = None;
+                    }
+                }
+            }
+            b"nack" if let Some(serial) = fixed(data, 0) => link.acknowledge(serial),
+            b"setd" if data == [0] => {
+                let mut payload = vec![0];
+                payload.extend_from_slice(config.name.as_bytes());
+                payload.push(0);
+                link.send(b"SETD", &payload);
+            }
+            b"audg" if data.len() >= 18 => {
+                if config.host_volume {
+                    self.gain = [1.0; 2];
+                } else if data[8] != 0 {
+                    self.gain = [fixed(data, 10).unwrap_or(0), fixed(data, 14).unwrap_or(0)]
+                        .map(|gain| f64::from(gain) / 65_536.0);
+                } else {
+                    self.gain = [1.0; 2];
+                }
+            }
+            b"aude" if data.len() >= 2 => {
+                self.enabled = data[1] != 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, link: &mut Link, data: &[u8]) -> io::Result<()> {
+        let interval = fixed(data, 14).unwrap_or(0);
+        let now = Instant::now();
+        match data.first().copied() {
+            Some(b's') => {
+                let start = match Start::from_payload(data, link.peer()?) {
+                    Ok(start) => start,
+                    Err(error) => {
+                        eprintln!("SlimProto start rejected: {error}");
+                        self.status(link, *b"STMn", 0);
+                        return Ok(());
+                    }
+                };
+                if !start.automatic || self.tracks.back().is_some_and(|t| !t.next_announced) {
+                    self.clear()?;
+                }
+                if self.tracks.is_empty() {
+                    self.wait_for_deadline = !start.automatic;
+                    self.start_at = start.automatic.then_some(now);
+                }
+                if self.tracks.len() >= 2 {
+                    self.status(link, *b"STMn", 0);
+                    return Ok(());
+                }
+                self.end_since = None;
+                self.next_id += 1;
+                self.tracks.push_back(Track::open(self.next_id, start, self.route.clone())?);
+                self.status(link, *b"STMc", 0)
+            }
+            Some(b'q') => {
+                self.clear()?;
+                link.discard_events();
+                self.status(link, *b"STMf", 0)
+            }
+            Some(b'f') => {
+                // In Trill this cancels a prefetched track without dropping
+                // samples currently in the output device.
+                if self.tracks.len() > 1 {
+                    self.tracks.pop_back();
+                    if let Some(track) = self.tracks.front_mut() {
+                        track.next_announced = false;
+                    }
+                } else {
+                    self.clear()?;
+                }
+                self.status(link, *b"STMf", 0)
+            }
+            Some(b'p') if interval > 0 => {
+                self.hold_until = Some(now + Duration::from_millis(u64::from(interval)));
+            }
+            Some(b'p') => {
+                self.paused = true;
+                self.status(link, *b"STMp", 0)
+            }
+            Some(b'u') => {
+                let delta = if interval == 0 {
+                    0
+                } else {
+                    interval.wrapping_sub(self.jiffies(now)) as i32
+                };
+                self.start_at = Some(now + Duration::from_millis(delta.max(0) as u64));
+                self.wait_for_deadline = false;
+                self.paused = false;
+                self.hold_until = None;
+                self.status(link, *b"STMr", 0)
+            }
+            Some(b'a') => {
+                self.skip_ms = self.skip_ms.saturating_add(interval).min(10_000);
+            }
+            Some(b't') => self.status(link, *b"STMt", interval),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.tracks.clear();
+        self.timeline = Timeline::default();
+        self.format = None;
+        self.start_at = None;
+        self.hold_until = None;
+        self.paused = false;
+        self.wait_for_deadline = false;
+        self.end_since = None;
+        self.skip_ms = 0;
+        self.rebuffering = false;
+        self.sync_starved = false;
+        self.sync_recovery = None;
+        self.output.clear()
+    }
+
+    fn tick(&mut self, link: &mut Link) -> io::Result<()> {
+        let queued = if self.format.is_some() {
+            self.output.queued_frames()?
+        } else {
+            0
+        };
+        if !self.timeline.present(queued).is_empty() {
+            self.status(link, *b"STMs", 0);
+        }
+        let mut budget = if self.adaptive.max == 0 { 0 } else { self.adaptive.target() };
+        for index in 0..self.tracks.len() {
+            let track = &mut self.tracks[index];
+            let was_open = track.opened;
+            if let Err(error) = track.fill(budget) {
+                eprintln!("PCM stream failed: {error}");
+                self.clear()?;
+                self.status(link, *b"STMn", 0);
+                return Ok(());
+            }
+            budget = budget.saturating_sub(track.buffered_ms().div_ceil(1000).min(u32::from(u16::MAX)) as u16);
+            if !was_open && track.opened {
+                self.status(link, *b"STMe", 0);
+            }
+        }
+        if let Some(track) = self.tracks.front_mut()
+            && !track.ready_announced
+            && track.ready()
+        {
+            track.ready_announced = true;
+            if self.wait_for_deadline {
+                self.status(link, *b"STMl", 0);
+            }
+        }
+
+        // Warm a newly opened output before a scheduled group start.
+        if self.format.is_none()
+            && let Some(track) = self.tracks.front().filter(|track| track.ready_announced)
+        {
+            self.output.configure(track.format)?;
+            self.format = Some(track.format);
+        }
+
+        let now = Instant::now();
+        if self.paused
+            || self.wait_for_deadline
+            || self.start_at.is_some_and(|time| time > now)
+            || self.hold_until.is_some_and(|time| time > now)
+        {
+            return Ok(());
+        }
+
+        if self
+            .tracks
+            .front()
+            .is_some_and(|t| t.ended && !t.next_announced && self.timeline.track == Some(t.id))
+        {
+            self.tracks
+                .front_mut()
+                .expect("track exists")
+                .next_announced = true;
+            self.status(link, *b"STMd", 0);
+        }
+
+        if self
+            .tracks
+            .front()
+            .is_some_and(|t| t.ended && t.frames() == 0)
+        {
+            if self.tracks.len() > 1 {
+                self.tracks.pop_front();
+                self.skip_ms = 0;
+            } else if queued == 0 {
+                let since = *self.end_since.get_or_insert(now);
+                if now.duration_since(since) >= Duration::from_millis(150) {
+                    self.tracks.pop_front();
+                    self.end_since = None;
+                    self.status(link, *b"STMu", 0);
+                }
+            }
+        }
+
+        let Some(track) = self.tracks.front().filter(|t| t.ready_announced) else {
+            return Ok(());
+        };
+        let starved = track.sync && !track.ended && self.timeline.track == Some(track.id)
+            && queued == 0 && track.frames() < 2;
+        if starved != self.sync_starved {
+            self.sync_starved = starved;
+            if starved {
+                self.sync_recovery = None;
+                self.sync_status(link, 1);
+            } else if track.sync && self.timeline.track == Some(track.id) {
+                self.sync_recovery = Some(now + Duration::from_millis(120));
+                self.sync_status(link, 2);
+            }
+        }
+        if self.sync_recovery.is_some_and(|until| now < until) {
+            return Ok(());
+        }
+        self.sync_recovery = None;
+        let track = self.tracks.front_mut().expect("ready track exists");
+        if self.adaptive.max > 0 && track.input.transfer.resumable.load(Ordering::Relaxed) && !track.ended {
+            self.rebuffering |= queued == 0 && track.frames() == 0;
+            if self.rebuffering && track.buffered_ms() < 750 {
+                return Ok(());
+            }
+        }
+        self.rebuffering = false;
+        if self
+            .format
+            .is_none_or(|f| (f.rate, f.channels) != (track.format.rate, track.format.channels))
+        {
+            if queued > 0 {
+                return Ok(());
+            }
+            self.output.configure(track.format)?;
+            self.format = Some(track.format);
+        }
+
+        let channels = track.channels();
+        if self.skip_ms > 0 {
+            let seek = rate::media_ms(track.cursor, track.format.rate).saturating_add(self.skip_ms);
+            track.sync_skip_ms = track.sync_skip_ms.max(seek);
+            self.skip_ms = 0;
+        }
+        if track.sync_skip_ms > 0 {
+            let target = u64::from(track.sync_skip_ms) * u64::from(track.format.rate) * (rate::UNIT / 1000);
+            let skip = (target.saturating_sub(track.cursor) / rate::UNIT) as usize;
+            let discard = skip.min(track.frames());
+            track.samples.discard(discard * channels);
+            track.cursor += discard as u64 * rate::UNIT;
+            if skip > discard && !track.ended {
+                return Ok(());
+            }
+            track.sync_skip_ms = 0;
+        }
+        let space = self.output.writable_frames(track.format, queued)?;
+        let phase = track.cursor % rate::UNIT;
+        let write = rate::frames(track.frames(), space, phase, track.step, track.ended);
+        if write == 0 {
+            return Ok(());
+        }
+        self.scratch.clear();
+        let gain = if self.enabled { self.gain.map(|g| g * track.gain) } else { [0.0; 2] };
+        rate::render(track.samples.iter().copied(), channels, phase, track.step, write, gain, &mut self.scratch);
+        let accepted = self.output.write(&self.scratch)?;
+        if accepted > write {
+            return Err(io::Error::other("output accepted more frames than supplied"));
+        }
+        self.timeline.append(track, accepted);
+        let advance = (accepted as u64 * track.step)
+            .min(track.frames() as u64 * rate::UNIT - phase);
+        track.samples.discard(((phase + advance) / rate::UNIT) as usize * channels);
+        track.cursor += advance;
+        track.rendered += accepted as u64;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_excludes_output_queue_and_keeps_track_boundaries() {
+        let mut timeline = Timeline {
+            submitted: 3000,
+            spans: VecDeque::from([
+                Span {
+                    track: 1,
+                    start: 0,
+                    end: 2000,
+                    offset: 0,
+                    output_offset: 0,
+                    generation: None,
+                    step: rate::UNIT,
+                    rate: 1000,
+                },
+                Span {
+                    track: 2,
+                    start: 2000,
+                    end: 3000,
+                    offset: 0,
+                    output_offset: 0,
+                    generation: None,
+                    step: rate::UNIT,
+                    rate: 1000,
+                },
+            ]),
+            ..Timeline::default()
+        };
+        assert_eq!(timeline.present(3000), []);
+        assert_eq!(timeline.present(1100), [1]);
+        assert_eq!(timeline.elapsed, 1900);
+        assert_eq!(timeline.present(980), [2]);
+        assert_eq!(timeline.elapsed, 20);
+    }
+}
+
+#[cfg(all(test, trill_fuzz))]
+#[path = "../../fuzz/driver.rs"]
+mod fuzz_driver;
+
+#[cfg(all(test, trill_fuzz))]
+fn exercise(data: &[u8]) {
+    let Some((&kind, bytes)) = data.split_first() else { return };
+    match kind % 3 {
+        0 => wire::exercise_frames(bytes),
+        1 => stream::exercise_http(bytes),
+        _ => {
+            let peer = "192.0.2.1:3483".parse().unwrap();
+            if let Ok(start) = wire::Start::from_payload(bytes, peer) {
+                assert_eq!(start.address.ip(), peer.ip());
+                assert!(start.format.frame_bytes() > 0);
+                assert!(!start.request.is_empty());
+            }
+        }
+    }
+}

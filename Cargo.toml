@@ -1,0 +1,19 @@
+[package]
+name = "trill-slimproto-player"
+version = "0.1.1"
+edition = "2024"
+license = "LGPL-2.1-only"
+repository = "https://github.com/TrillPlayer/trill-slimproto-player"
+description = "A standalone SlimProto PCM player for Trill"
+
+[features]
+default = ["pulse", "aac"]
+aac = ["symphonia/aac"]
+pulse = []
+alsa = []
+
+[dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(trill_fuzz)'] }

@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Desktop output through libpulse, including PipeWire's PulseAudio server.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io;
+use std::ptr::{self, NonNull};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trill_slimproto_player::{Format, Output};
+
+#[repr(C)]
+struct SampleSpec {
+    format: c_int,
+    rate: u32,
+    channels: u8,
+}
+
+#[repr(C)]
+struct BufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+#[link(name = "pulse")]
+unsafe extern "C" {
+    fn pa_mainloop_new() -> *mut c_void;
+    fn pa_mainloop_free(mainloop: *mut c_void);
+    fn pa_mainloop_get_api(mainloop: *mut c_void) -> *mut c_void;
+    fn pa_mainloop_iterate(mainloop: *mut c_void, block: c_int, retval: *mut c_int) -> c_int;
+    fn pa_context_new(api: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn pa_context_unref(context: *mut c_void);
+    fn pa_context_connect(
+        context: *mut c_void,
+        server: *const c_char,
+        flags: c_int,
+        api: *const c_void,
+    ) -> c_int;
+    fn pa_context_disconnect(context: *mut c_void);
+    fn pa_context_get_state(context: *const c_void) -> c_int;
+    fn pa_context_errno(context: *const c_void) -> c_int;
+    fn pa_strerror(code: c_int) -> *const c_char;
+    fn pa_parse_sample_format(format: *const c_char) -> c_int;
+    fn pa_stream_new(
+        context: *mut c_void,
+        name: *const c_char,
+        spec: *const SampleSpec,
+        map: *const c_void,
+    ) -> *mut c_void;
+    fn pa_stream_connect_playback(
+        stream: *mut c_void,
+        sink: *const c_char,
+        attr: *const BufferAttr,
+        flags: c_int,
+        volume: *const c_void,
+        sync_stream: *mut c_void,
+    ) -> c_int;
+    fn pa_stream_disconnect(stream: *mut c_void) -> c_int;
+    fn pa_stream_unref(stream: *mut c_void);
+    fn pa_stream_get_state(stream: *const c_void) -> c_int;
+    fn pa_stream_writable_size(stream: *const c_void) -> usize;
+    fn pa_stream_write(
+        stream: *mut c_void,
+        data: *const c_void,
+        length: usize,
+        free: Option<unsafe extern "C" fn(*mut c_void)>,
+        offset: i64,
+        seek: c_int,
+    ) -> c_int;
+    fn pa_stream_get_latency(stream: *mut c_void, usec: *mut u64, negative: *mut c_int) -> c_int;
+}
+
+const CONTEXT_READY: c_int = 4;
+const STREAM_READY: c_int = 2;
+const INTERPOLATE_TIMING: c_int = 0x0002;
+const AUTO_TIMING_UPDATE: c_int = 0x0008;
+const ADJUST_LATENCY: c_int = 0x2000;
+const SEEK_RELATIVE: c_int = 0;
+const FRAME_SAMPLE_BYTES: usize = size_of::<i32>();
+const NO_DATA: c_int = 16;
+
+struct Mainloop(NonNull<c_void>);
+
+impl Drop for Mainloop {
+    fn drop(&mut self) {
+        // The context and stream are released before this owner is dropped.
+        unsafe { pa_mainloop_free(self.0.as_ptr()) };
+    }
+}
+
+pub struct Device {
+    mainloop: Mainloop,
+    context: NonNull<c_void>,
+    stream: Option<NonNull<c_void>>,
+    sink: Option<CString>,
+    name: CString,
+    rate: u32,
+    frame_bytes: usize,
+    submitted: usize,
+    pending: usize,
+    timing_since: Instant,
+}
+
+impl Device {
+    pub fn new(sink: Option<&str>, name: &str) -> io::Result<Self> {
+        let name = CString::new(name).map_err(io::Error::other)?;
+        let sink = sink
+            .map(CString::new)
+            .transpose()
+            .map_err(io::Error::other)?;
+        let mainloop = Mainloop(
+            NonNull::new(unsafe { pa_mainloop_new() })
+                .ok_or_else(|| io::Error::other("couldn't create PulseAudio main loop"))?,
+        );
+        // All libpulse calls run on the same player thread. The simple
+        // mainloop owns its API pointer for the lifetime of the context.
+        let context = NonNull::new(unsafe {
+            pa_context_new(
+                pa_mainloop_get_api(mainloop.0.as_ptr()),
+                c"Trill SlimProto".as_ptr(),
+            )
+        })
+        .ok_or_else(|| io::Error::other("couldn't create PulseAudio context"))?;
+        let device = Self {
+            mainloop,
+            context,
+            stream: None,
+            sink,
+            name,
+            rate: 0,
+            frame_bytes: 0,
+            submitted: 0,
+            pending: 0,
+            timing_since: Instant::now(),
+        };
+        // A null address follows the desktop session's server and PULSE_SERVER.
+        if unsafe { pa_context_connect(context.as_ptr(), ptr::null(), 0, ptr::null()) } < 0 {
+            return Err(device.error("connect"));
+        }
+        device.wait("connect", CONTEXT_READY, || unsafe {
+            pa_context_get_state(context.as_ptr())
+        })?;
+        Ok(device)
+    }
+
+    fn pump(&self) -> io::Result<()> {
+        if unsafe { pa_mainloop_iterate(self.mainloop.0.as_ptr(), 0, ptr::null_mut()) } < 0 {
+            return Err(self.error("process events"));
+        }
+        Ok(())
+    }
+
+    fn wait(&self, action: &str, ready: c_int, state: impl Fn() -> c_int) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            self.pump()?;
+            match state() {
+                value if value == ready => return Ok(()),
+                value if value == 0 || value > ready => return Err(self.error(action)),
+                _ if Instant::now() >= deadline => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("PulseAudio: timed out waiting to {action}"),
+                    ));
+                }
+                _ => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+
+    fn error(&self, action: &str) -> io::Error {
+        // The error description returned by libpulse has static lifetime.
+        let text = unsafe { CStr::from_ptr(pa_strerror(pa_context_errno(self.context.as_ptr()))) };
+        io::Error::other(format!(
+            "PulseAudio: couldn't {action}: {}",
+            text.to_string_lossy()
+        ))
+    }
+
+    fn ready_stream(&self) -> io::Result<*mut c_void> {
+        let stream = self
+            .stream
+            .ok_or_else(|| io::Error::other("PulseAudio stream is closed"))?
+            .as_ptr();
+        if unsafe { pa_stream_get_state(stream) } != STREAM_READY {
+            return Err(self.error("use playback stream"));
+        }
+        Ok(stream)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.clear();
+        unsafe {
+            pa_context_disconnect(self.context.as_ptr());
+            pa_context_unref(self.context.as_ptr());
+        }
+    }
+}
+
+impl Output for Device {
+    fn configure(&mut self, format: Format) -> io::Result<()> {
+        self.clear()?;
+        let native = if cfg!(target_endian = "little") {
+            c"s32le"
+        } else {
+            c"s32be"
+        };
+        let spec = SampleSpec {
+            format: unsafe { pa_parse_sample_format(native.as_ptr()) },
+            rate: format.rate,
+            channels: format.channels,
+        };
+        // libpulse copies the sample spec and name during stream creation.
+        let stream = NonNull::new(unsafe {
+            pa_stream_new(
+                self.context.as_ptr(),
+                self.name.as_ptr(),
+                &spec,
+                ptr::null(),
+            )
+        })
+        .ok_or_else(|| self.error("create playback stream"))?;
+        self.stream = Some(stream);
+        self.rate = format.rate;
+        self.frame_bytes = usize::from(format.channels) * FRAME_SAMPLE_BYTES;
+        let frame_bytes = self.frame_bytes as u32;
+        // Leave room for the audio server's processing quantum and resampling.
+        // Playback positions use the measured latency, including this buffer.
+        let attr = BufferAttr {
+            maxlength: u32::MAX,
+            tlength: (self.rate / 10) * frame_bytes,
+            prebuf: frame_bytes,
+            minreq: (self.rate / 100) * frame_bytes,
+            fragsize: u32::MAX,
+        };
+        let flags = INTERPOLATE_TIMING | AUTO_TIMING_UPDATE | ADJUST_LATENCY;
+        let dest = self.sink.as_ref().map_or(ptr::null(), |sink| sink.as_ptr());
+        let stream = stream.as_ptr();
+        if unsafe {
+            pa_stream_connect_playback(stream, dest, &attr, flags, ptr::null(), ptr::null_mut())
+        } < 0
+        {
+            return Err(self.error("connect playback stream"));
+        }
+        self.wait("open playback stream", STREAM_READY, || unsafe {
+            pa_stream_get_state(stream)
+        })?;
+        self.timing_since = Instant::now();
+        Ok(())
+    }
+
+    fn writable_frames(&mut self, _format: Format, _queued: usize) -> io::Result<usize> {
+        let stream = self.ready_stream()?;
+        let bytes = unsafe { pa_stream_writable_size(stream) };
+        if bytes == usize::MAX {
+            return Err(self.error("query writable playback frames"));
+        }
+        // Accept at most 50 ms in one call even if the daemon requests more.
+        Ok((bytes / self.frame_bytes).min(self.rate as usize / 20))
+    }
+
+    fn write(&mut self, samples: &[i32]) -> io::Result<usize> {
+        let stream = self.ready_stream()?;
+        let bytes = size_of_val(samples);
+        let frames = bytes / self.frame_bytes;
+        // Passing no free callback asks libpulse to copy the samples.
+        if unsafe {
+            pa_stream_write(
+                stream,
+                samples.as_ptr().cast(),
+                bytes,
+                None,
+                0,
+                SEEK_RELATIVE,
+            )
+        } < 0
+        {
+            return Err(self.error("write playback audio"));
+        }
+        self.submitted += frames;
+        self.pending += frames;
+        Ok(frames)
+    }
+
+    fn queued_frames(&mut self) -> io::Result<usize> {
+        self.pump()?;
+        let stream = self.ready_stream()?;
+        if self.submitted == 0 {
+            return Ok(0);
+        }
+        let mut usec = 0;
+        let mut negative = 0;
+        let timing = unsafe { pa_stream_get_latency(stream, &mut usec, &mut negative) };
+        if timing == 0 {
+            let delay = (usec.saturating_mul(u64::from(self.rate))).div_ceil(1_000_000) as usize;
+            self.pending = if negative != 0 {
+                0
+            } else {
+                delay.min(self.submitted)
+            };
+            self.timing_since = Instant::now();
+        } else if unsafe { pa_context_errno(self.context.as_ptr()) } != NO_DATA
+            || self.timing_since.elapsed() >= Duration::from_secs(2)
+        {
+            return Err(self.error("measure playback latency"));
+        }
+        // At startup the daemon may need a timing round trip. Until it
+        // reports a cursor, preserve the last known pending count.
+        Ok(self.pending)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        if let Some(stream) = self.stream.take() {
+            unsafe {
+                pa_stream_disconnect(stream.as_ptr());
+                pa_stream_unref(stream.as_ptr());
+            }
+        }
+        self.submitted = 0;
+        self.pending = 0;
+        Ok(())
+    }
+}
