@@ -133,6 +133,26 @@ pub struct Device {
     corked: bool,
     underflows: Box<AtomicU32>,
     underflow_report: Instant,
+    /// Why playback ran dry, gathered between underrun reports.
+    gaps: Gaps,
+}
+
+/// Timing of the engine's calls, to tell a slow loop from missing audio
+/// when playback runs dry.
+struct Gaps {
+    last_tick: Option<Instant>,
+    last_write: Option<Instant>,
+    tick_ms: u128,
+    write_ms: u128,
+    /// Least audio queued in the daemon when the engine wrote, in ms.
+    queued_ms: Option<u64>,
+    written_ms: u64,
+}
+
+impl Gaps {
+    fn new() -> Self {
+        Self { last_tick: None, last_write: None, tick_ms: 0, write_ms: 0, queued_ms: None, written_ms: 0 }
+    }
 }
 
 impl Device {
@@ -169,6 +189,7 @@ impl Device {
             corked: false,
             underflows: Box::new(AtomicU32::new(0)),
             underflow_report: Instant::now(),
+            gaps: Gaps::new(),
         };
         // A null address follows the desktop session's server and PULSE_SERVER.
         if unsafe { pa_context_connect(context.as_ptr(), ptr::null(), 0, ptr::null()) } < 0 {
@@ -320,6 +341,7 @@ impl Output for Device {
         }
         unsafe { pa_operation_unref(operation) };
         self.corked = paused;
+        self.gaps.last_write = None;
         self.pump()
     }
 
@@ -351,12 +373,23 @@ impl Output for Device {
         {
             return Err(self.error("write playback audio"));
         }
+        let now = Instant::now();
+        if let Some(last) = self.gaps.last_write.replace(now) {
+            self.gaps.write_ms = self.gaps.write_ms.max(now.duration_since(last).as_millis());
+        }
+        let queued_ms = self.pending as u64 * 1000 / u64::from(self.rate.max(1));
+        self.gaps.queued_ms = Some(self.gaps.queued_ms.map_or(queued_ms, |least| least.min(queued_ms)));
+        self.gaps.written_ms += frames as u64 * 1000 / u64::from(self.rate.max(1));
         self.submitted += frames;
         self.pending += frames;
         Ok(frames)
     }
 
     fn queued_frames(&mut self) -> io::Result<usize> {
+        let now = Instant::now();
+        if let Some(last) = self.gaps.last_tick.replace(now) {
+            self.gaps.tick_ms = self.gaps.tick_ms.max(now.duration_since(last).as_millis());
+        }
         self.pump()?;
         let stream = self.ready_stream()?;
         if self.submitted == 0 {
@@ -381,9 +414,22 @@ impl Output for Device {
         if self.underflow_report.elapsed() >= UNDERRUN_REPORT {
             let count = self.underflows.swap(0, Ordering::Relaxed);
             if count > 0 {
-                eprintln!("PulseAudio: playback ran dry {count} times in the last {} s", UNDERRUN_REPORT.as_secs());
+                // A long tick gap means the player's loop stalled; a long write
+                // gap with short ticks means it had no decoded audio to give.
+                let gaps = &self.gaps;
+                eprintln!(
+                    "PulseAudio: playback ran dry {count} times in the last {} s \
+                     (wrote {} ms; longest gap between ticks {} ms, between writes {} ms; \
+                     least queued at a write {} ms)",
+                    UNDERRUN_REPORT.as_secs(),
+                    gaps.written_ms,
+                    gaps.tick_ms,
+                    gaps.write_ms,
+                    gaps.queued_ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+                );
             }
             self.underflow_report = Instant::now();
+            self.gaps = Gaps { last_tick: self.gaps.last_tick, last_write: self.gaps.last_write, ..Gaps::new() };
         }
         // At startup the daemon may need a timing round trip. Until it
         // reports a cursor, preserve the last known pending count.
@@ -400,6 +446,7 @@ impl Output for Device {
         self.submitted = 0;
         self.pending = 0;
         self.corked = false;
+        self.gaps.last_write = None;
         Ok(())
     }
 }
