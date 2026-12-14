@@ -8,6 +8,8 @@ The first milestone covers server-decoded PCM, up to 48 kHz, using SlimProto con
 
 Run these commands from the repository root. The default Linux build links against the system libpulse development library (`libpulse-dev` on Debian and Ubuntu). It plays through PulseAudio or [PipeWire's PulseAudio service](https://docs.pipewire.org/page_man_pipewire-pulse_1.html). Start it as the desktop user so it can reach that user's audio service.
 
+The PulseAudio output asks the audio service to hold about half a second (it may grant less) and starts after 100 ms. Shared services such as Home Assistant OS's can't keep a shorter request topped up. Pause corks the stream, so it still stops at once. The player prints the buffer it was granted, and every 10 seconds the number of times playback ran dry, if any.
+
 ```sh
 cargo test --locked
 cargo build --release --locked

@@ -42,6 +42,11 @@ pub trait Output {
     }
     /// Discard queued sound and return the device to an empty state.
     fn clear(&mut self) -> io::Result<()>;
+    /// Hold or release queued sound. Backends with a long queue implement
+    /// this so a pause is immediate. The engine releases it before writing.
+    fn pause(&mut self, _paused: bool) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +325,7 @@ struct Engine<'a, A> {
     start_at: Option<Instant>,
     hold_until: Option<Instant>,
     paused: bool,
+    output_paused: bool,
     wait_for_deadline: bool,
     end_since: Option<Instant>,
     skip_ms: u32,
@@ -345,6 +351,7 @@ impl<'a, A: Output> Engine<'a, A> {
             start_at: None,
             hold_until: None,
             paused: false,
+            output_paused: false,
             wait_for_deadline: false,
             end_since: None,
             skip_ms: 0,
@@ -577,6 +584,8 @@ impl<'a, A: Output> Engine<'a, A> {
             }
             Some(b'p') => {
                 self.paused = true;
+                self.output.pause(true)?;
+                self.output_paused = true;
                 self.status(link, *b"STMp", 0)
             }
             Some(b'u') => {
@@ -607,6 +616,7 @@ impl<'a, A: Output> Engine<'a, A> {
         self.start_at = None;
         self.hold_until = None;
         self.paused = false;
+        self.output_paused = false;
         self.wait_for_deadline = false;
         self.end_since = None;
         self.skip_ms = 0;
@@ -665,6 +675,10 @@ impl<'a, A: Output> Engine<'a, A> {
             || self.hold_until.is_some_and(|time| time > now)
         {
             return Ok(());
+        }
+        if self.output_paused {
+            self.output.pause(false)?;
+            self.output_paused = false;
         }
 
         if self

@@ -151,9 +151,10 @@ fn connect(address: SocketAddr, config: &Config, session: u64, seq: Option<u32>)
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(2)))?;
-    // Status traffic can wait through momentary TCP stalls. Bound that wait
-    // so it cannot starve the output device when a route disappears.
-    socket.set_write_timeout(Some(Duration::from_millis(20)))?;
+    // Status traffic can wait through TCP stalls. A failed write drops the
+    // connection, so allow longer than a busy host's scheduling delay; the
+    // output device holds half a second or more, so the wait can't starve it.
+    socket.set_write_timeout(Some(Duration::from_millis(250)))?;
     wire::send(&mut socket, b"HELO", &wire::hello(config.address, config.local_volume, session, seq))?;
     Ok(socket)
 }

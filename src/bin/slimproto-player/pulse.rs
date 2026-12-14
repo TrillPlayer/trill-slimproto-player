@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,19 @@ unsafe extern "C" {
         seek: c_int,
     ) -> c_int;
     fn pa_stream_get_latency(stream: *mut c_void, usec: *mut u64, negative: *mut c_int) -> c_int;
+    fn pa_stream_get_buffer_attr(stream: *mut c_void) -> *const BufferAttr;
+    fn pa_stream_set_underflow_callback(
+        stream: *mut c_void,
+        callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+        userdata: *mut c_void,
+    );
+    fn pa_stream_cork(
+        stream: *mut c_void,
+        cork: c_int,
+        callback: *const c_void,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
+    fn pa_operation_unref(operation: *mut c_void);
 }
 
 const CONTEXT_READY: c_int = 4;
@@ -81,6 +95,20 @@ const ADJUST_LATENCY: c_int = 0x2000;
 const SEEK_RELATIVE: c_int = 0;
 const FRAME_SAMPLE_BYTES: usize = size_of::<i32>();
 const NO_DATA: c_int = 16;
+/// Audio the daemon holds for this stream. Shared audio services, such as
+/// Home Assistant OS's, can't keep a short request topped up: a 100 ms target
+/// there played milliseconds of sound at a time. Pause corks the stream, so
+/// a long buffer doesn't delay it. Positions use the measured latency.
+const TARGET_MS: u32 = 500;
+/// Audio buffered before playback starts, and again after an underrun.
+const START_MS: u32 = 100;
+/// Report underruns at most this often.
+const UNDERRUN_REPORT: Duration = Duration::from_secs(10);
+
+unsafe extern "C" fn underflow(_stream: *mut c_void, count: *mut c_void) {
+    // The count lives in a Box owned by the Device, which outlives the stream.
+    unsafe { &*count.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+}
 
 struct Mainloop(NonNull<c_void>);
 
@@ -102,6 +130,9 @@ pub struct Device {
     submitted: usize,
     pending: usize,
     timing_since: Instant,
+    corked: bool,
+    underflows: Box<AtomicU32>,
+    underflow_report: Instant,
 }
 
 impl Device {
@@ -135,6 +166,9 @@ impl Device {
             submitted: 0,
             pending: 0,
             timing_since: Instant::now(),
+            corked: false,
+            underflows: Box::new(AtomicU32::new(0)),
+            underflow_report: Instant::now(),
         };
         // A null address follows the desktop session's server and PULSE_SERVER.
         if unsafe { pa_context_connect(context.as_ptr(), ptr::null(), 0, ptr::null()) } < 0 {
@@ -233,14 +267,21 @@ impl Output for Device {
         // Playback positions use the measured latency, including this buffer.
         let attr = BufferAttr {
             maxlength: u32::MAX,
-            tlength: (self.rate / 10) * frame_bytes,
-            prebuf: frame_bytes,
-            minreq: (self.rate / 100) * frame_bytes,
+            tlength: (self.rate * TARGET_MS / 1000) * frame_bytes,
+            prebuf: (self.rate * START_MS / 1000) * frame_bytes,
+            minreq: (self.rate / 50) * frame_bytes,
             fragsize: u32::MAX,
         };
         let flags = INTERPOLATE_TIMING | AUTO_TIMING_UPDATE | ADJUST_LATENCY;
         let dest = self.sink.as_ref().map_or(ptr::null(), |sink| sink.as_ptr());
         let stream = stream.as_ptr();
+        unsafe {
+            pa_stream_set_underflow_callback(
+                stream,
+                Some(underflow),
+                ptr::from_ref::<AtomicU32>(&self.underflows).cast_mut().cast(),
+            );
+        }
         if unsafe {
             pa_stream_connect_playback(stream, dest, &attr, flags, ptr::null(), ptr::null_mut())
         } < 0
@@ -251,7 +292,35 @@ impl Output for Device {
             pa_stream_get_state(stream)
         })?;
         self.timing_since = Instant::now();
+        let granted = unsafe { pa_stream_get_buffer_attr(stream) };
+        if let Some(granted) = unsafe { granted.as_ref() } {
+            let ms = |bytes: u32| u64::from(bytes) * 1000 / u64::from(self.rate * frame_bytes);
+            eprintln!(
+                "PulseAudio: {} Hz, {} ms buffer, starting after {} ms",
+                self.rate,
+                ms(granted.tlength),
+                ms(granted.prebuf)
+            );
+        }
         Ok(())
+    }
+
+    fn pause(&mut self, paused: bool) -> io::Result<()> {
+        if paused == self.corked {
+            return Ok(());
+        }
+        let Some(stream) = self.stream else {
+            return Ok(());
+        };
+        let operation = unsafe {
+            pa_stream_cork(stream.as_ptr(), c_int::from(paused), ptr::null(), ptr::null_mut())
+        };
+        if operation.is_null() {
+            return Err(self.error(if paused { "pause playback" } else { "resume playback" }));
+        }
+        unsafe { pa_operation_unref(operation) };
+        self.corked = paused;
+        self.pump()
     }
 
     fn writable_frames(&mut self, _format: Format, _queued: usize) -> io::Result<usize> {
@@ -260,8 +329,8 @@ impl Output for Device {
         if bytes == usize::MAX {
             return Err(self.error("query writable playback frames"));
         }
-        // Accept at most 50 ms in one call even if the daemon requests more.
-        Ok((bytes / self.frame_bytes).min(self.rate as usize / 20))
+        // Accept at most 100 ms in one call even if the daemon requests more.
+        Ok((bytes / self.frame_bytes).min(self.rate as usize / 10))
     }
 
     fn write(&mut self, samples: &[i32]) -> io::Result<usize> {
@@ -309,6 +378,13 @@ impl Output for Device {
         {
             return Err(self.error("measure playback latency"));
         }
+        if self.underflow_report.elapsed() >= UNDERRUN_REPORT {
+            let count = self.underflows.swap(0, Ordering::Relaxed);
+            if count > 0 {
+                eprintln!("PulseAudio: playback ran dry {count} times in the last {} s", UNDERRUN_REPORT.as_secs());
+            }
+            self.underflow_report = Instant::now();
+        }
         // At startup the daemon may need a timing round trip. Until it
         // reports a cursor, preserve the last known pending count.
         Ok(self.pending)
@@ -323,6 +399,7 @@ impl Output for Device {
         }
         self.submitted = 0;
         self.pending = 0;
+        self.corked = false;
         Ok(())
     }
 }
