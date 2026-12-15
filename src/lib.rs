@@ -47,6 +47,10 @@ pub trait Output {
     fn pause(&mut self, _paused: bool) -> io::Result<()> {
         Ok(())
     }
+    /// The player was switched on or off in Trill. Told once when the server
+    /// first says which, then on each change, for a host that switches an
+    /// amplifier with the player.
+    fn power(&mut self, _on: bool) {}
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +335,8 @@ struct Engine<'a, A> {
     skip_ms: u32,
     gain: [f64; 2],
     enabled: bool,
+    /// The power state last passed to [`Output::power`].
+    power_told: Option<bool>,
     scratch: Vec<i32>,
     adaptive: Adaptive,
     route: Route,
@@ -357,6 +363,7 @@ impl<'a, A: Output> Engine<'a, A> {
             skip_ms: 0,
             gain: [1.0; 2],
             enabled: true,
+            power_told: None,
             scratch: Vec::new(),
             adaptive: Adaptive::new(Instant::now()),
             route,
@@ -526,6 +533,10 @@ impl<'a, A: Output> Engine<'a, A> {
             }
             b"aude" if data.len() >= 2 => {
                 self.enabled = data[1] != 0;
+                if self.power_told != Some(self.enabled) {
+                    self.power_told = Some(self.enabled);
+                    self.output.power(self.enabled);
+                }
             }
             _ => {}
         }

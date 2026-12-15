@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use trill_slimproto_player::{Config, Format, Output};
 
-const USAGE: &str = "Usage: slimproto-player [SERVER[:PORT]] [-m MAC | --id-file FILE] [-n NAME] [--pulse [SINK] | --alsa DEVICE | --clock]";
+const USAGE: &str = "Usage: slimproto-player [SERVER[:PORT]] [-m MAC | --id-file FILE] [-n NAME] [--power-command PROGRAM] [--pulse [SINK] | --alsa DEVICE | --clock]";
 const SLIMPROTO_PORT: u16 = 3483;
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "{USAGE}\n\n  -s, --server SERVER   IP address or hostname (default port {SLIMPROTO_PORT}); without one, the\n                        first Trill server that answers on the local network\n  -m, --mac MAC        Player identity (defaults to a network interface MAC)\n      --id-file FILE   Keep the player identity in FILE, made up the first time\n  -n, --name NAME      Player name (defaults to the system hostname)"
+            "{USAGE}\n\n  -s, --server SERVER   IP address or hostname (default port {SLIMPROTO_PORT}); without one, the\n                        first Trill server that answers on the local network\n  -m, --mac MAC        Player identity (defaults to a network interface MAC)\n      --id-file FILE   Keep the player identity in FILE, made up the first time\n  -n, --name NAME      Player name (defaults to the system hostname)\n      --power-command PROGRAM\n                       Run PROGRAM with `on` or `off` when the player is switched on or off\n                       in Trill (once at the start, then on each change), e.g. to switch an amplifier"
         );
         return Ok(());
     }
@@ -52,6 +52,7 @@ fn run() -> io::Result<()> {
     let mut mac = None;
     let mut name = None;
     let mut id_file = None;
+    let mut power_command = None;
     let mut output = None;
     while let Some(argument) = arguments.next() {
         let field = match argument {
@@ -59,6 +60,7 @@ fn run() -> io::Result<()> {
             "-m" | "--mac" => &mut mac,
             "-n" | "--name" => &mut name,
             "--id-file" => &mut id_file,
+            "--power-command" => &mut power_command,
             _ => {
                 let mode = match argument {
                     "--clock" => OutputMode::Clock,
@@ -125,28 +127,86 @@ fn run() -> io::Result<()> {
         host_volume: false,
     };
     let stop = AtomicBool::new(false);
+    let power = power_command.map(PowerCommand::new);
     match output.unwrap_or_default() {
-        OutputMode::Clock => trill_slimproto_player::play(&config, &mut ClockOutput::new(), &stop),
+        OutputMode::Clock => play(&config, ClockOutput::new(), power, &stop),
         #[cfg(all(target_os = "linux", feature = "alsa"))]
-        OutputMode::Alsa(device) => {
-            trill_slimproto_player::play(&config, &mut alsa::Device::new(&device)?, &stop)
+        OutputMode::Alsa(device) => play(&config, alsa::Device::new(&device)?, power, &stop),
+        #[cfg(all(target_os = "linux", feature = "pulse"))]
+        OutputMode::Desktop | OutputMode::Pulse(None) => {
+            play(&config, pulse::Device::new(None, &config.name)?, power, &stop)
         }
         #[cfg(all(target_os = "linux", feature = "pulse"))]
-        OutputMode::Desktop | OutputMode::Pulse(None) => trill_slimproto_player::play(
-            &config,
-            &mut pulse::Device::new(None, &config.name)?,
-            &stop,
-        ),
-        #[cfg(all(target_os = "linux", feature = "pulse"))]
-        OutputMode::Pulse(Some(sink)) => trill_slimproto_player::play(
-            &config,
-            &mut pulse::Device::new(Some(&sink), &config.name)?,
-            &stop,
-        ),
+        OutputMode::Pulse(Some(sink)) => {
+            play(&config, pulse::Device::new(Some(&sink), &config.name)?, power, &stop)
+        }
         #[cfg(not(all(target_os = "linux", feature = "pulse")))]
         OutputMode::Desktop => Err(invalid_argument(
             "Choose an audio output. This build omits PulseAudio.",
         )),
+    }
+}
+
+fn play(config: &Config, output: impl Output, power: Option<PowerCommand>, stop: &AtomicBool) -> io::Result<()> {
+    trill_slimproto_player::play(config, &mut Powered { output, power }, stop)
+}
+
+/// Runs `--power-command` with `on` or `off`, one at a time and in order, off
+/// the audio thread (switching an amplifier can take a while).
+struct PowerCommand(std::sync::mpsc::Sender<bool>);
+
+impl PowerCommand {
+    fn new(program: &str) -> Self {
+        let program = program.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            while let Ok(mut on) = rx.recv() {
+                // Only the latest of a burst of changes matters.
+                while let Ok(next) = rx.try_recv() {
+                    on = next;
+                }
+                let state = if on { "on" } else { "off" };
+                match std::process::Command::new(&program).arg(state).stdin(std::process::Stdio::null()).status() {
+                    Ok(status) if status.success() => eprintln!("Power {state}: ran {program}"),
+                    Ok(status) => eprintln!("Power {state}: {program} failed ({status})"),
+                    Err(error) => eprintln!("Power {state}: can't run {program}: {error}"),
+                }
+            }
+        });
+        Self(tx)
+    }
+}
+
+/// An audio output that also tells a [`PowerCommand`] about power changes.
+struct Powered<O> {
+    output: O,
+    power: Option<PowerCommand>,
+}
+
+impl<O: Output> Output for Powered<O> {
+    fn configure(&mut self, format: Format) -> io::Result<()> {
+        self.output.configure(format)
+    }
+    fn write(&mut self, samples: &[i32]) -> io::Result<usize> {
+        self.output.write(samples)
+    }
+    fn queued_frames(&mut self) -> io::Result<usize> {
+        self.output.queued_frames()
+    }
+    fn writable_frames(&mut self, format: Format, queued: usize) -> io::Result<usize> {
+        self.output.writable_frames(format, queued)
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        self.output.clear()
+    }
+    fn pause(&mut self, paused: bool) -> io::Result<()> {
+        self.output.pause(paused)
+    }
+    fn power(&mut self, on: bool) {
+        self.output.power(on);
+        if let Some(command) = &self.power {
+            let _ = command.0.send(on);
+        }
     }
 }
 
