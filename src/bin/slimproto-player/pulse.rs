@@ -99,13 +99,15 @@ const NO_DATA: c_int = 16;
 /// there played milliseconds of sound at a time. Pause corks the stream, so
 /// a long buffer doesn't delay it. Positions use the measured latency.
 ///
-/// The buffer is the stream's own, on top of the sound card's (no
-/// ADJUST_LATENCY): asking the daemon to shrink the card's buffer to fit
-/// made the Raspberry Pi I2S output under Home Assistant OS run dry about
-/// eight times a second (Kitchen, December 2026).
-const TARGET_MS: u32 = 750;
-/// Audio buffered before playback starts, and again after an underrun.
-const START_MS: u32 = 100;
+/// The Raspberry Pi I2S output under Home Assistant OS takes about 0.9 s
+/// from each stream at a time (a 1.8 s card buffer in two fragments), so the
+/// stream keeps two seconds, on top of the card's own buffer (no
+/// ADJUST_LATENCY, which would shrink that).
+const TARGET_MS: u32 = 2000;
+/// Audio buffered before playback starts, and again after an underrun: more
+/// than such a card takes at once, or it runs dry on every gulp (Kitchen ran
+/// dry eight times a second with 100 ms, and its position stood still).
+const START_MS: u32 = 1000;
 /// Report underruns at most this often.
 const UNDERRUN_REPORT: Duration = Duration::from_secs(10);
 
