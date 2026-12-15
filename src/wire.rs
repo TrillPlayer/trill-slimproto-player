@@ -77,8 +77,10 @@ pub fn hello(id: [u8; 6], local_volume: bool, session: u64, resume: Option<u32>)
     payload[1] = 1;
     payload[2..8].copy_from_slice(&id);
     payload.extend_from_slice(b"Model=trill-player,ModelName=Trill Rust Player,MaxSampleRate=48000,AccuratePlayPoints=1,TrillSync=1,flc,mp3");
+    // `heaac`: Trill's own token for a player that decodes HE-AAC v1 and v2
+    // too, so Trill can send those streams as they come.
     #[cfg(feature = "aac")]
-    payload.extend_from_slice(b",aac");
+    payload.extend_from_slice(b",aac,heaac");
     payload.extend_from_slice(b",ogg,pcm");
     if local_volume {
         payload.extend_from_slice(b",LocalVolume=1");
