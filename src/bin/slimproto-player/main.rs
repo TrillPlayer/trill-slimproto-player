@@ -40,9 +40,12 @@ fn main() -> ExitCode {
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--find-servers"] {
+        return find_servers();
+    }
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "{USAGE}\n\n  -s, --server SERVER   IP address or hostname (default port {SLIMPROTO_PORT}); without one, the\n                        first Trill server that answers on the local network\n  -m, --mac MAC        Player identity (defaults to a network interface MAC)\n      --id-file FILE   Keep the player identity in FILE, made up the first time\n  -n, --name NAME      Player name (defaults to the system hostname)\n      --power-command PROGRAM\n                       Run PROGRAM with `on` or `off` when the player is switched on or off\n                       in Trill (once at the start, then on each change), e.g. to switch an amplifier"
+            "{USAGE}\n\n  -s, --server SERVER   IP address or hostname (default port {SLIMPROTO_PORT}); without one, the\n                        first Trill server that answers on the local network\n  -m, --mac MAC        Player identity (defaults to a network interface MAC)\n      --id-file FILE   Keep the player identity in FILE, made up the first time\n  -n, --name NAME      Player name (defaults to the system hostname)\n      --find-servers   List the Trill servers answering on the local network (address, tab, name) and exit\n      --power-command PROGRAM\n                       Run PROGRAM with `on` or `off` when the player is switched on or off\n                       in Trill (once at the start, then on each change), e.g. to switch an amplifier"
         );
         return Ok(());
     }
@@ -210,6 +213,53 @@ impl<O: Output> Output for Powered<O> {
     }
 }
 
+/// Ask the local network for Trill servers for two seconds and print each
+/// that answers, as `address<TAB>name`.
+fn find_servers() -> io::Result<()> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_broadcast(true)?;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let request = b"eIPAD\0NAME\0JSON\0";
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut found: Vec<IpAddr> = Vec::new();
+    let mut asked = 0;
+    while Instant::now() < deadline {
+        if asked < 3 {
+            socket.send_to(request, ("255.255.255.255", SLIMPROTO_PORT))?;
+            asked += 1;
+        }
+        let mut buffer = [0u8; 1500];
+        let Ok((n, from)) = socket.recv_from(&mut buffer) else { continue };
+        if buffer.first() != Some(&b'E') {
+            continue;
+        }
+        let (address, name) = parse_answer(&buffer[1..n], from.ip());
+        if !found.contains(&address) {
+            found.push(address);
+            println!("{address}\t{}", name.replace(['\t', '\n', '\r'], " "));
+        }
+    }
+    Ok(())
+}
+
+/// A discovery answer's address (IPAD, else the sender) and NAME.
+fn parse_answer(reply: &[u8], from: IpAddr) -> (IpAddr, String) {
+    let mut address = from;
+    let mut name = String::new();
+    let mut i = 0;
+    while i + 5 <= reply.len() {
+        let length = reply[i + 4] as usize;
+        let value = reply.get(i + 5..i + 5 + length).unwrap_or_default();
+        match &reply[i..i + 4] {
+            b"IPAD" => if let Some(ip) = std::str::from_utf8(value).ok().and_then(|v| v.parse::<IpAddr>().ok()) { address = ip },
+            b"NAME" => name = String::from_utf8_lossy(value).into_owned(),
+            _ => {}
+        }
+        i += 5 + length;
+    }
+    (address, name)
+}
+
 /// Find a Trill server on the local network (SlimProto discovery), retrying
 /// until one answers.
 fn discover() -> io::Result<SocketAddr> {
@@ -224,20 +274,7 @@ fn discover() -> io::Result<SocketAddr> {
         if let Ok((n, from)) = socket.recv_from(&mut buffer)
             && buffer.first() == Some(&b'E')
         {
-            let reply = &buffer[1..n];
-            let mut address = from.ip();
-            let mut name = String::new();
-            let mut i = 0;
-            while i + 5 <= reply.len() {
-                let length = reply[i + 4] as usize;
-                let value = reply.get(i + 5..i + 5 + length).unwrap_or_default();
-                match &reply[i..i + 4] {
-                    b"IPAD" => if let Some(ip) = std::str::from_utf8(value).ok().and_then(|v| v.parse::<IpAddr>().ok()) { address = ip },
-                    b"NAME" => name = String::from_utf8_lossy(value).into_owned(),
-                    _ => {}
-                }
-                i += 5 + length;
-            }
+            let (address, name) = parse_answer(&buffer[1..n], from.ip());
             eprintln!("Found {} at {address}", if name.is_empty() { "a server" } else { &name });
             return Ok(SocketAddr::new(address, SLIMPROTO_PORT));
         }
