@@ -91,7 +91,6 @@ const CONTEXT_READY: c_int = 4;
 const STREAM_READY: c_int = 2;
 const INTERPOLATE_TIMING: c_int = 0x0002;
 const AUTO_TIMING_UPDATE: c_int = 0x0008;
-const ADJUST_LATENCY: c_int = 0x2000;
 const SEEK_RELATIVE: c_int = 0;
 const FRAME_SAMPLE_BYTES: usize = size_of::<i32>();
 const NO_DATA: c_int = 16;
@@ -99,7 +98,12 @@ const NO_DATA: c_int = 16;
 /// Home Assistant OS's, can't keep a short request topped up: a 100 ms target
 /// there played milliseconds of sound at a time. Pause corks the stream, so
 /// a long buffer doesn't delay it. Positions use the measured latency.
-const TARGET_MS: u32 = 500;
+///
+/// The buffer is the stream's own, on top of the sound card's (no
+/// ADJUST_LATENCY): asking the daemon to shrink the card's buffer to fit
+/// made the Raspberry Pi I2S output under Home Assistant OS run dry about
+/// eight times a second (Kitchen, December 2026).
+const TARGET_MS: u32 = 750;
 /// Audio buffered before playback starts, and again after an underrun.
 const START_MS: u32 = 100;
 /// Report underruns at most this often.
@@ -293,7 +297,7 @@ impl Output for Device {
             minreq: (self.rate / 50) * frame_bytes,
             fragsize: u32::MAX,
         };
-        let flags = INTERPOLATE_TIMING | AUTO_TIMING_UPDATE | ADJUST_LATENCY;
+        let flags = INTERPOLATE_TIMING | AUTO_TIMING_UPDATE;
         let dest = self.sink.as_ref().map_or(ptr::null(), |sink| sink.as_ptr());
         let stream = stream.as_ptr();
         unsafe {
@@ -317,10 +321,11 @@ impl Output for Device {
         if let Some(granted) = unsafe { granted.as_ref() } {
             let ms = |bytes: u32| u64::from(bytes) * 1000 / u64::from(self.rate * frame_bytes);
             eprintln!(
-                "PulseAudio: {} Hz, {} ms buffer, starting after {} ms",
+                "PulseAudio: {} Hz, {} ms buffer, starting after {} ms, topped up {} ms at a time",
                 self.rate,
                 ms(granted.tlength),
-                ms(granted.prebuf)
+                ms(granted.prebuf),
+                ms(granted.minreq)
             );
         }
         Ok(())
