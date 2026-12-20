@@ -24,6 +24,8 @@ pub enum Part {
 pub struct Stream {
     pub parts: Receiver<Part>,
     pub transfer: Arc<Transfer>,
+    /// Played from the device's own copy: nothing comes over the network.
+    pub local: bool,
     cancelled: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<TcpStream>>>,
 }
@@ -37,6 +39,18 @@ impl Stream {
         let worker_socket = socket.clone();
         let transfer = Arc::new(Transfer::default());
         let worker_transfer = transfer.clone();
+        if let Some((file, ms)) = crate::local::find(&start.request) {
+            thread::Builder::new()
+                .name("slimproto local file".into())
+                .spawn(move || {
+                    if let Err(error) = crate::local::run(&file, ms, &send, &worker_cancel)
+                        && !worker_cancel.load(Ordering::Relaxed)
+                    {
+                        let _ = send.send(Part::Failed(error));
+                    }
+                })?;
+            return Ok(Self { parts, transfer, local: true, cancelled, socket });
+        }
         let sink = if start.codec == Codec::Pcm {
             Sink::Pcm(start.format)
         } else {
@@ -59,6 +73,7 @@ impl Stream {
         Ok(Self {
             parts,
             transfer,
+            local: false,
             cancelled,
             socket,
         })

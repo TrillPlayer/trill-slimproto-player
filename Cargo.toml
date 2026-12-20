@@ -13,7 +13,7 @@ pulse = []
 alsa = []
 
 [dependencies]
-symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis"] }
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis", "isomp4", "alac", "wav", "aiff", "pcm"] }
 # AAC-LC, HE-AAC (SBR) and HE-AAC v2 (PS), in pure Rust.
 rusty_aac = { version = "2.3", optional = true }
 

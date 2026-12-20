@@ -82,6 +82,11 @@ pub fn hello(id: [u8; 6], local_volume: bool, session: u64, resume: Option<u32>)
     #[cfg(feature = "aac")]
     payload.extend_from_slice(b",aac,heaac");
     payload.extend_from_slice(b",ogg,pcm");
+    // Trill may name a file the player keeps (a download) for it to play
+    // instead of streaming it.
+    if crate::local::enabled() {
+        payload.extend_from_slice(b",TrillLocal=1");
+    }
     if local_volume {
         payload.extend_from_slice(b",LocalVolume=1");
     }

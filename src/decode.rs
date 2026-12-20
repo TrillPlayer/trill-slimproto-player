@@ -16,9 +16,9 @@ use std::sync::{
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, DecoderOptions},
+    codecs::{CODEC_TYPE_NULL, CodecParameters, DecoderOptions},
     errors::Error,
-    formats::FormatOptions,
+    formats::{FormatOptions, FormatReader, Packet},
     io::{MediaSourceStream, ReadOnlySource},
     meta::MetadataOptions,
     probe::Hint,
@@ -84,13 +84,32 @@ fn decode(codec: Codec, reader: PipeReader, send: &SyncSender<Part>) -> io::Resu
     let mut format = probed.format;
     let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the stream has no audio"))?;
-    let id = track.id;
+    let (id, params) = (track.id, track.codec_params.clone());
+    let mut reported = 0;
+    play(&mut *format, id, &params, 0.0, |_| {
+        let total = consumed.load(Ordering::Relaxed);
+        let bytes = total - reported;
+        reported = total;
+        bytes as usize
+    }, send)
+}
+
+/// Decode `id`'s packets from `format` with Symphonia and pass the audio on.
+/// `skip`: seconds of audio to drop first (after a seek that landed early).
+/// `bytes`: how much of the input a packet stands for.
+pub(crate) fn play(
+    format: &mut dyn FormatReader,
+    id: u32,
+    params: &CodecParameters,
+    mut skip: f64,
+    mut bytes: impl FnMut(&Packet) -> usize,
+    send: &SyncSender<Part>,
+) -> io::Result<()> {
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(params, &DecoderOptions::default())
         .map_err(failed)?;
     let mut shape: Option<(u32, usize)> = None;
     let mut buffer: Option<SampleBuffer<i32>> = None;
-    let mut reported = 0;
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -130,17 +149,20 @@ fn decode(codec: Codec, reader: PipeReader, send: &SyncSender<Part>) -> io::Resu
         }
         let buffer = buffer.as_mut().expect("sample buffer");
         buffer.copy_interleaved_ref(audio);
+        let dropped = take_skip(&mut skip, rate, buffer.samples().len() / channels);
         let samples: Vec<i32> = if channels == kept {
-            buffer.samples().to_vec()
+            buffer.samples()[dropped * channels..].to_vec()
         } else {
             // Mono stays mono; more than two channels keep the front pair.
-            buffer.samples().chunks_exact(channels).flat_map(|frame| frame[..kept].iter().copied()).collect()
+            buffer.samples()[dropped * channels..].chunks_exact(channels).flat_map(|frame| frame[..kept].iter().copied()).collect()
         };
-        let total = consumed.load(Ordering::Relaxed);
-        if send.send(Part::Audio(samples, (total - reported) as usize)).is_err() {
+        let size = bytes(&packet);
+        if samples.is_empty() {
+            continue;
+        }
+        if send.send(Part::Audio(samples, size)).is_err() {
             return Ok(());
         }
-        reported = total;
     }
     if shape.is_none() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the stream had no audio the player could decode"));
@@ -149,7 +171,19 @@ fn decode(codec: Codec, reader: PipeReader, send: &SyncSender<Part>) -> io::Resu
     Ok(())
 }
 
-fn failed(error: Error) -> io::Error {
+/// Of `frames` decoded at `rate`, how many fall in the `skip` seconds still
+/// to drop; takes them off `skip`.
+pub(crate) fn take_skip(skip: &mut f64, rate: u32, frames: usize) -> usize {
+    if *skip <= 0.0 {
+        return 0;
+    }
+    let wanted = (*skip * f64::from(rate)).round() as usize;
+    let dropped = wanted.min(frames);
+    *skip = if dropped < frames { 0.0 } else { *skip - frames as f64 / f64::from(rate) };
+    dropped
+}
+
+pub(crate) fn failed(error: Error) -> io::Error {
     match error {
         Error::IoError(e) => e,
         other => io::Error::new(io::ErrorKind::InvalidData, format!("can't decode the audio: {other}")),
@@ -159,11 +193,12 @@ fn failed(error: Error) -> io::Error {
 /// AAC in ADTS frames (all Trill sends), with rusty_aac: AAC-LC, and HE-AAC
 /// v1 (SBR) and v2 (PS), which Symphonia can't decode.
 #[cfg(feature = "aac")]
-mod aac {
+pub(crate) mod aac {
     use super::{Part, PipeReader};
     use crate::wire::Format;
     use std::io::{self, Read};
     use std::sync::{atomic::Ordering, mpsc::SyncSender};
+
 
     /// HE-AAC in ADTS says only "AAC-LC at the core rate": the decoder finds
     /// SBR (twice the rate) and PS (stereo from mono) in the first frames, so
@@ -172,16 +207,33 @@ mod aac {
 
     pub fn decode(mut reader: PipeReader, send: &SyncSender<Part>) -> io::Result<()> {
         let consumed = reader.consumed.clone();
-        let mut decoder = rusty_aac::AacDecoder::new();
+        let mut reported = 0;
+        decode_frames(rusty_aac::AacDecoder::new(), |frame| {
+            if !next_frame(&mut reader, frame)? {
+                return Ok(None);
+            }
+            let total = consumed.load(Ordering::Relaxed);
+            let bytes = total - reported;
+            reported = total;
+            Ok(Some(bytes as usize))
+        }, 0.0, send)
+    }
+
+    /// Decode the frames `next` gives (it fills the frame and says how many
+    /// input bytes it stands for, or None at the end) and pass the audio on,
+    /// dropping the first `skip` seconds.
+    pub(crate) fn decode_frames(
+        mut decoder: rusty_aac::AacDecoder,
+        mut next: impl FnMut(&mut Vec<u8>) -> io::Result<Option<usize>>,
+        mut skip: f64,
+        send: &SyncSender<Part>,
+    ) -> io::Result<()> {
         let mut frame = Vec::with_capacity(8192);
         let mut shape: Option<(u32, usize)> = None;
         // The first frames, held until the shape is known.
-        let mut early: Vec<rusty_aac::DecodedAudio> = Vec::new();
-        let mut reported = 0;
+        let mut early: Vec<(rusty_aac::DecodedAudio, usize)> = Vec::new();
         loop {
-            if !next_frame(&mut reader, &mut frame)? {
-                break;
-            }
+            let Some(bytes) = next(&mut frame)? else { break };
             let audio = match decoder.decode(&frame, None) {
                 Ok(audio) => audio,
                 // A damaged frame is skipped, as hardware players do.
@@ -191,36 +243,36 @@ mod aac {
                 continue;
             }
             let batch = match shape {
-                Some(_) => vec![audio],
+                Some(_) => vec![(audio, bytes)],
                 None => {
-                    early.push(audio);
+                    early.push((audio, bytes));
                     if early.len() < SETTLE {
                         continue;
                     }
-                    let last = early.last().expect("an early frame");
+                    let last = &early.last().expect("an early frame").0;
                     let kept = usize::from(last.channels).min(2);
                     let rate = last.sample_rate;
                     let format = Format { rate, channels: kept as u8, bits: 32, little_endian: cfg!(target_endian = "little") };
                     let _ = send.send(Part::Format(format));
                     shape = Some((rate, kept));
                     // Frames from before SBR or PS showed up don't fit: dropped.
-                    std::mem::take(&mut early).into_iter().filter(|a| a.sample_rate == rate && usize::from(a.channels) >= kept).collect()
+                    std::mem::take(&mut early).into_iter().filter(|(a, _)| a.sample_rate == rate && usize::from(a.channels) >= kept).collect()
                 }
             };
             let (rate, kept) = shape.expect("the shape is known");
-            for audio in batch {
-                if !send_audio(send, &audio, rate, kept, consumed.load(Ordering::Relaxed), &mut reported)? {
+            for (audio, bytes) in batch {
+                if !send_audio(send, &audio, rate, kept, bytes, &mut skip)? {
                     return Ok(());
                 }
             }
         }
         // A stream shorter than the settling frames.
-        if shape.is_none() && let Some(last) = early.last() {
+        if shape.is_none() && let Some((last, _)) = early.last() {
             let (rate, kept) = (last.sample_rate, usize::from(last.channels).min(2));
             let _ = send.send(Part::Format(Format { rate, channels: kept as u8, bits: 32, little_endian: cfg!(target_endian = "little") }));
             shape = Some((rate, kept));
-            for audio in early.iter().filter(|a| a.sample_rate == rate && usize::from(a.channels) >= kept) {
-                if !send_audio(send, audio, rate, kept, consumed.load(Ordering::Relaxed), &mut reported)? {
+            for (audio, bytes) in early.iter().filter(|(a, _)| a.sample_rate == rate && usize::from(a.channels) >= kept) {
+                if !send_audio(send, audio, rate, kept, *bytes, &mut skip)? {
                     return Ok(());
                 }
             }
@@ -233,21 +285,24 @@ mod aac {
     }
 
     /// Pass one decoded frame on. False when the player has stopped listening.
-    fn send_audio(send: &SyncSender<Part>, audio: &rusty_aac::DecodedAudio, rate: u32, kept: usize, total: u64, reported: &mut u64) -> io::Result<bool> {
+    fn send_audio(send: &SyncSender<Part>, audio: &rusty_aac::DecodedAudio, rate: u32, kept: usize, bytes: usize, skip: &mut f64) -> io::Result<bool> {
         let channels = usize::from(audio.channels);
         if rate != audio.sample_rate || channels < kept {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the AAC stream changed shape part-way through"));
         }
         let to_i32 = |v: f32| (f64::from(v.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32;
+        let dropped = super::take_skip(skip, rate, audio.frames());
+        let audio_samples = &audio.samples[dropped * channels..];
+        if audio_samples.is_empty() {
+            return Ok(true);
+        }
         let samples: Vec<i32> = if channels == kept {
-            audio.samples.iter().map(|&v| to_i32(v)).collect()
+            audio_samples.iter().map(|&v| to_i32(v)).collect()
         } else {
             // More than two channels keep the front pair.
-            audio.samples.chunks_exact(channels).flat_map(|f| f[..kept].iter().map(|&v| to_i32(v))).collect()
+            audio_samples.chunks_exact(channels).flat_map(|f| f[..kept].iter().map(|&v| to_i32(v))).collect()
         };
-        let ok = send.send(Part::Audio(samples, (total - *reported) as usize)).is_ok();
-        *reported = total;
-        Ok(ok)
+        Ok(send.send(Part::Audio(samples, bytes)).is_ok())
     }
 
     /// Read the next whole ADTS frame into `frame`, skipping anything between

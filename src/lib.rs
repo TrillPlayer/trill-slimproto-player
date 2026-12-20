@@ -7,11 +7,13 @@
 
 mod control;
 mod decode;
+mod local;
 mod network;
 mod rate;
 mod stream;
 mod wire;
 
+pub use local::{LocalFile, set_files as set_local_files};
 pub use network::Route;
 pub use wire::Format;
 
@@ -118,13 +120,19 @@ impl Track {
     fn open(id: u64, start: Start, route: Route) -> io::Result<Self> {
         let format = start.format;
         let threshold = start.threshold_frames;
-        let threshold_ms = start.threshold_ms;
-        let compressed = start.codec != wire::Codec::Pcm;
+        let mut threshold_ms = start.threshold_ms;
+        let mut compressed = start.codec != wire::Codec::Pcm;
         let gain = start.gain;
         let generation = start.generation;
+        let input = Stream::open(start, route)?;
+        // A file of its own is decoded here, whatever Trill would have sent.
+        if input.local {
+            compressed = true;
+            threshold_ms = threshold_ms.max(750);
+        }
         Ok(Self {
             id,
-            input: Stream::open(start, route)?,
+            input,
             format,
             samples: PcmBuffer::default(),
             threshold,
@@ -387,11 +395,16 @@ impl<'a, A: Output> Engine<'a, A> {
             } else {
                 let since = *lost_since.get_or_insert_with(Instant::now);
                 let resumable = self.tracks.front().is_some_and(|t| t.input.transfer.resumable.load(Ordering::Relaxed));
-                if !self.tracks.is_empty() && (self.adaptive.max == 0 || !resumable) {
+                // The device's own copies play on without Trill.
+                let local = !self.tracks.is_empty() && self.tracks.iter().all(|t| t.input.local);
+                if !self.tracks.is_empty() && !local && (self.adaptive.max == 0 || !resumable) {
                     self.clear()?;
                     link.discard_events();
                 }
-                if since.elapsed() >= Duration::from_secs(u64::from(self.adaptive.max).max(15) + 15) {
+                // The wait for Trill starts once they've finished.
+                if local {
+                    lost_since = Some(Instant::now());
+                } else if since.elapsed() >= Duration::from_secs(u64::from(self.adaptive.max).max(15) + 15) {
                     return Err(io::Error::new(io::ErrorKind::NotConnected, "Trill did not reconnect"));
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -400,7 +413,10 @@ impl<'a, A: Output> Engine<'a, A> {
                 self.adaptive.update(Instant::now(), true, None, self.paused);
             }
             self.tick(link)?;
-            if heartbeat.elapsed() >= Duration::from_secs(1) {
+            // Playing its own copy alone, the player has little to tell Trill
+            // between events: it doesn't send audio, and nothing is synced.
+            let quiet = self.tracks.front().is_some_and(|t| t.input.local && !t.sync);
+            if heartbeat.elapsed() >= Duration::from_secs(if quiet { 10 } else { 1 }) {
                 self.survey(link);
                 self.status(link, *b"STMt", 0);
                 heartbeat = Instant::now();
@@ -658,6 +674,10 @@ impl<'a, A: Output> Engine<'a, A> {
             }
             budget = budget.saturating_sub(track.buffered_ms().div_ceil(1000).min(u32::from(u16::MAX)) as u16);
             if !was_open && track.opened {
+                // Tell Trill this stream comes from the device's own copy.
+                if track.input.local && link.extended && let Some(seq) = track.generation {
+                    link.send(b"NLOC", &seq.to_be_bytes());
+                }
                 self.status(link, *b"STMe", 0);
             }
         }
