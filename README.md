@@ -8,7 +8,9 @@ The first milestone covers server-decoded PCM, up to 48 kHz, using SlimProto con
 
 Run these commands from the repository root. The default Linux build links against the system libpulse development library (`libpulse-dev` on Debian and Ubuntu). It plays through PulseAudio or [PipeWire's PulseAudio service](https://docs.pipewire.org/page_man_pipewire-pulse_1.html). Start it as the desktop user so it can reach that user's audio service.
 
-The PulseAudio output asks the audio service to hold about half a second (it may grant less) and starts after 100 ms. Shared services such as Home Assistant OS's can't keep a shorter request topped up. Pause corks the stream, so it still stops at once. The player prints the buffer it was granted, and every 10 seconds the number of times playback ran dry, if any.
+A timed pause (`strm p` with an interval) puts silence into the stream after the audio already queued, and a skip is measured from what is being heard. Both take the length of the queue to be heard. Until then `NSYN` reports carry flag 4, and further corrections are ignored.
+
+The PulseAudio output asks the audio service to hold two seconds (it may grant less) and starts after one. Positions come from the service's own timing reports, carried forward at the device's rate; libpulse's interpolation is far out for many seconds after a start on cards that take a second of audio at a time. Shared services such as Home Assistant OS's can't keep a shorter request topped up. Pause corks the stream, so it still stops at once. The player prints the buffer it was granted, and every 10 seconds the number of times playback ran dry, if any.
 
 ```sh
 cargo test --locked

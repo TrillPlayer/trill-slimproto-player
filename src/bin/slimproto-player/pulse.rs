@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Desktop output through libpulse, including PipeWire's PulseAudio server.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::io;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trill_slimproto_player::{Format, Output};
 
@@ -24,6 +25,26 @@ struct BufferAttr {
     prebuf: u32,
     minreq: u32,
     fragsize: u32,
+}
+
+/// `pa_timing_info`: what the audio server last said about the stream.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimingInfo {
+    seconds: c_long,
+    micros: c_long,
+    synchronized_clocks: c_int,
+    sink_usec: u64,
+    source_usec: u64,
+    transport_usec: u64,
+    playing: c_int,
+    write_index_corrupt: c_int,
+    write_index: i64,
+    read_index_corrupt: c_int,
+    read_index: i64,
+    configured_sink_usec: u64,
+    configured_source_usec: u64,
+    since_underrun: i64,
 }
 
 #[link(name = "pulse")]
@@ -71,7 +92,12 @@ unsafe extern "C" {
         offset: i64,
         seek: c_int,
     ) -> c_int;
-    fn pa_stream_get_latency(stream: *mut c_void, usec: *mut u64, negative: *mut c_int) -> c_int;
+    fn pa_stream_get_timing_info(stream: *mut c_void) -> *const TimingInfo;
+    fn pa_stream_update_timing_info(
+        stream: *mut c_void,
+        callback: *const c_void,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
     fn pa_stream_get_buffer_attr(stream: *mut c_void) -> *const BufferAttr;
     fn pa_stream_set_underflow_callback(
         stream: *mut c_void,
@@ -89,11 +115,11 @@ unsafe extern "C" {
 
 const CONTEXT_READY: c_int = 4;
 const STREAM_READY: c_int = 2;
-const INTERPOLATE_TIMING: c_int = 0x0002;
 const AUTO_TIMING_UPDATE: c_int = 0x0008;
 const SEEK_RELATIVE: c_int = 0;
 const FRAME_SAMPLE_BYTES: usize = size_of::<i32>();
-const NO_DATA: c_int = 16;
+/// How often to ask the audio server where the stream has got to.
+const TIMING_INTERVAL: Duration = Duration::from_millis(200);
 /// Audio the daemon holds for this stream. Shared audio services, such as
 /// Home Assistant OS's, can't keep a short request topped up: a 100 ms target
 /// there played milliseconds of sound at a time. Pause corks the stream, so
@@ -116,6 +142,46 @@ unsafe extern "C" fn underflow(_stream: *mut c_void, count: *mut c_void) {
     unsafe { &*count.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Where the stream is, from the audio server's own reports. Each gives the
+/// frames that had left the device at a moment; in between, the device plays
+/// at its rate. libpulse's interpolation isn't used: after every start it ran
+/// up to 0.8 s out for 15 s or more on a card that takes 0.9 s at a time.
+#[derive(Default)]
+struct Cursor {
+    /// Frames played at `epoch`, were it playing then, from recent reports.
+    starts: VecDeque<i64>,
+    /// Frames the device had taken when the stream last ran dry.
+    dry: Option<i64>,
+}
+
+impl Cursor {
+    /// A report that `played` frames had left the device, and `taken` had
+    /// been handed to it, `at_us` microseconds after the epoch.
+    fn report(&mut self, at_us: i64, played: i64, taken: i64, playing: bool, rate: u32) {
+        if !playing {
+            // What the device holds plays out; nothing follows it.
+            self.dry = Some(taken);
+            return;
+        }
+        if self.dry.take().is_some() {
+            self.starts.clear();
+        }
+        self.starts.push_back(played - at_us * i64::from(rate) / 1_000_000);
+        if self.starts.len() > 5 {
+            self.starts.pop_front();
+        }
+    }
+
+    /// Frames played by `now_us`, or None before the first sound.
+    fn played(&self, now_us: i64, rate: u32) -> Option<i64> {
+        let mut starts: Vec<_> = self.starts.iter().copied().collect();
+        starts.sort_unstable();
+        let start = starts.get(starts.len() / 2)?;
+        let played = start + now_us * i64::from(rate) / 1_000_000;
+        Some(self.dry.map_or(played, |taken| played.min(taken)).max(0))
+    }
+}
+
 struct Mainloop(NonNull<c_void>);
 
 impl Drop for Mainloop {
@@ -135,6 +201,11 @@ pub struct Device {
     frame_bytes: usize,
     submitted: usize,
     pending: usize,
+    epoch: Instant,
+    cursor: Cursor,
+    /// The last timing report used, by its timestamp.
+    reported: (c_long, c_long),
+    timing_asked: Instant,
     timing_since: Instant,
     corked: bool,
     underflows: Box<AtomicU32>,
@@ -191,6 +262,10 @@ impl Device {
             frame_bytes: 0,
             submitted: 0,
             pending: 0,
+            epoch: Instant::now(),
+            cursor: Cursor::default(),
+            reported: (0, 0),
+            timing_asked: Instant::now(),
             timing_since: Instant::now(),
             corked: false,
             underflows: Box::new(AtomicU32::new(0)),
@@ -299,7 +374,7 @@ impl Output for Device {
             minreq: (self.rate / 50) * frame_bytes,
             fragsize: u32::MAX,
         };
-        let flags = INTERPOLATE_TIMING | AUTO_TIMING_UPDATE;
+        let flags = AUTO_TIMING_UPDATE;
         let dest = self.sink.as_ref().map_or(ptr::null(), |sink| sink.as_ptr());
         let stream = stream.as_ptr();
         unsafe {
@@ -348,6 +423,8 @@ impl Output for Device {
         }
         unsafe { pa_operation_unref(operation) };
         self.corked = paused;
+        // Hold the position while paused, then wait for fresh reports.
+        self.cursor = Cursor::default();
         self.gaps.last_write = None;
         self.pump()
     }
@@ -402,21 +479,37 @@ impl Output for Device {
         if self.submitted == 0 {
             return Ok(0);
         }
-        let mut usec = 0;
-        let mut negative = 0;
-        let timing = unsafe { pa_stream_get_latency(stream, &mut usec, &mut negative) };
-        if timing == 0 {
-            let delay = (usec.saturating_mul(u64::from(self.rate))).div_ceil(1_000_000) as usize;
-            self.pending = if negative != 0 {
-                0
-            } else {
-                delay.min(self.submitted)
-            };
-            self.timing_since = Instant::now();
-        } else if unsafe { pa_context_errno(self.context.as_ptr()) } != NO_DATA
-            || self.timing_since.elapsed() >= Duration::from_secs(2)
-        {
+        if self.timing_asked.elapsed() >= TIMING_INTERVAL {
+            self.timing_asked = now;
+            let operation = unsafe { pa_stream_update_timing_info(stream, ptr::null(), ptr::null_mut()) };
+            if !operation.is_null() {
+                unsafe { pa_operation_unref(operation) };
+            }
+        }
+        if let Some(info) = unsafe { pa_stream_get_timing_info(stream).as_ref() } {
+            let stamp = (info.seconds, info.micros);
+            if stamp != self.reported && info.read_index_corrupt == 0 {
+                self.reported = stamp;
+                self.timing_since = now;
+                if !self.corked {
+                    let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_micros() as i64);
+                    // A report is milliseconds old; a longer age is a clock change.
+                    let age = (wall - (stamp.0 as i64 * 1_000_000 + stamp.1 as i64)).clamp(0, 1_000_000);
+                    let at = now.duration_since(self.epoch).as_micros() as i64 - age;
+                    let taken = info.read_index / self.frame_bytes as i64;
+                    let held = (info.sink_usec * u64::from(self.rate) / 1_000_000) as i64;
+                    self.cursor.report(at, taken - held, taken, info.playing != 0, self.rate);
+                }
+            }
+        }
+        if self.timing_since.elapsed() >= Duration::from_secs(5) {
             return Err(self.error("measure playback latency"));
+        }
+        // At startup nothing has been heard yet. While paused, and until the
+        // server reports again, the last known count stands.
+        let now_us = now.duration_since(self.epoch).as_micros() as i64;
+        if let Some(played) = self.cursor.played(now_us, self.rate) {
+            self.pending = self.submitted.saturating_sub(played as usize);
         }
         if self.underflow_report.elapsed() >= UNDERRUN_REPORT {
             let count = self.underflows.swap(0, Ordering::Relaxed);
@@ -438,8 +531,6 @@ impl Output for Device {
             self.underflow_report = Instant::now();
             self.gaps = Gaps { last_tick: self.gaps.last_tick, last_write: self.gaps.last_write, ..Gaps::new() };
         }
-        // At startup the daemon may need a timing round trip. Until it
-        // reports a cursor, preserve the last known pending count.
         Ok(self.pending)
     }
 
@@ -453,7 +544,39 @@ impl Output for Device {
         self.submitted = 0;
         self.pending = 0;
         self.corked = false;
+        self.cursor = Cursor::default();
         self.gaps.last_write = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_position_follows_the_device_from_its_first_reports() {
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.played(0, 1000), None);
+        // Nothing of the stream has reached the output for the first second.
+        cursor.report(100_000, -900, 900, true, 1000);
+        assert_eq!(cursor.played(500_000, 1000), Some(0));
+        // The device takes 900 ms at a time; the position stays smooth, and
+        // one bad report doesn't move it.
+        cursor.report(700_000, -300, 900, true, 1000);
+        cursor.report(900_000, 400, 1800, true, 1000);
+        cursor.report(1_100_000, 100, 1800, true, 1000);
+        assert_eq!(cursor.played(1_500_000, 1000), Some(500));
+    }
+
+    #[test]
+    fn the_position_stops_at_the_end_and_resumes_after_running_dry() {
+        let mut cursor = Cursor::default();
+        cursor.report(0, 0, 1000, true, 1000);
+        cursor.report(500_000, 0, 1000, false, 1000);
+        assert_eq!(cursor.played(800_000, 1000), Some(800));
+        assert_eq!(cursor.played(5_000_000, 1000), Some(1000));
+        cursor.report(6_000_000, 1000, 2000, true, 1000);
+        assert_eq!(cursor.played(6_300_000, 1000), Some(1300));
     }
 }

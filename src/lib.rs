@@ -299,6 +299,26 @@ impl Timeline {
         self.submitted = end;
     }
 
+    /// Record silence written between two parts of a track: the output moves
+    /// on and the media position stands still.
+    fn append_silence(&mut self, track: &Track, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        let end = self.submitted + frames as u64;
+        self.spans.push_back(Span {
+            track: track.id,
+            start: self.submitted,
+            end,
+            offset: track.cursor,
+            output_offset: track.rendered,
+            generation: track.generation,
+            step: 0,
+            rate: track.format.rate,
+        });
+        self.submitted = end;
+    }
+
     /// Return tracks that have just crossed the output cursor in order.
     fn present(&mut self, queued: usize) -> Vec<u64> {
         let presented = self
@@ -335,7 +355,12 @@ struct Engine<'a, A> {
     timeline: Timeline,
     format: Option<Format>,
     start_at: Option<Instant>,
-    hold_until: Option<Instant>,
+    /// Silence still to be written for a timed pause.
+    silence_ms: u32,
+    silence_frames: usize,
+    /// Where in the submitted audio the last hold or skip ends. Until the
+    /// output gets there, the position doesn't show the correction.
+    correction_end: Option<u64>,
     paused: bool,
     output_paused: bool,
     wait_for_deadline: bool,
@@ -363,7 +388,9 @@ impl<'a, A: Output> Engine<'a, A> {
             timeline: Timeline::default(),
             format: None,
             start_at: None,
-            hold_until: None,
+            silence_ms: 0,
+            silence_frames: 0,
+            correction_end: None,
             paused: false,
             output_paused: false,
             wait_for_deadline: false,
@@ -453,13 +480,31 @@ impl<'a, A: Output> Engine<'a, A> {
         }
     }
 
+    /// A hold or skip has been asked for and hasn't reached the output yet.
+    fn correcting(&self) -> bool {
+        self.silence_ms > 0
+            || self.silence_frames > 0
+            || self.skip_ms > 0
+            || self.tracks.front().is_some_and(|track| track.sync_skip_ms > 0)
+            || self.correction_end.is_some_and(|end| self.timeline.presented <= end)
+    }
+
+    /// Trill wants the sound heard now to be at `target` ms. Skip the
+    /// difference from the audio still to be written: the queue ahead of it
+    /// plays out first, so the write position is no measure of the distance.
+    fn seek_heard(&mut self, target: u32) {
+        if target > 0 && !self.correcting() {
+            self.skip_ms = target.saturating_sub(self.timeline.elapsed).min(10_000);
+        }
+    }
+
     fn sync_status(&self, link: &mut Link, flags: u8) {
         let Some(seq) = self.timeline.generation.filter(|_| link.extended && link.online()) else { return };
         let mut payload = [0; 17];
         for (index, field) in [seq, self.jiffies(Instant::now()), self.timeline.elapsed, self.timeline.output_elapsed].into_iter().enumerate() {
             payload[index * 4..index * 4 + 4].copy_from_slice(&field.to_be_bytes());
         }
-        let held = self.paused || self.hold_until.is_some_and(|until| until > Instant::now());
+        let held = self.paused || self.correcting();
         payload[16] = flags | if held { 4 } else { 0 };
         link.send(b"NSYN", &payload);
     }
@@ -518,10 +563,12 @@ impl<'a, A: Output> Engine<'a, A> {
             }
             b"nsyn" if data.len() == 13 => {
                 let seq = fixed(data, 0).unwrap_or(0);
+                if self.timeline.generation == Some(seq) {
+                    self.seek_heard(fixed(data, 8).unwrap_or(0));
+                }
                 if let Some(track) = self.tracks.iter_mut().find(|track| track.generation == Some(seq)) {
                     let ppm = (fixed(data, 4).unwrap_or(0) as i32).clamp(-50_000, 50_000);
                     track.step = rate::UNIT.saturating_add_signed(i64::from(ppm));
-                    track.sync_skip_ms = track.sync_skip_ms.max(fixed(data, 8).unwrap_or(0));
                     track.sync = data[12] != 0;
                     if self.timeline.generation == Some(seq) && self.sync_recovery.is_some()
                         && !self.sync_starved
@@ -607,7 +654,11 @@ impl<'a, A: Output> Engine<'a, A> {
                 self.status(link, *b"STMf", 0)
             }
             Some(b'p') if interval > 0 => {
-                self.hold_until = Some(now + Duration::from_millis(u64::from(interval)));
+                // Silence goes in after the queued audio. Withholding audio
+                // instead only drained the queue, which then filled again.
+                if !self.tracks.is_empty() && !self.correcting() {
+                    self.silence_ms = interval.min(10_000);
+                }
             }
             Some(b'p') => {
                 self.paused = true;
@@ -624,7 +675,8 @@ impl<'a, A: Output> Engine<'a, A> {
                 self.start_at = Some(now + Duration::from_millis(delta.max(0) as u64));
                 self.wait_for_deadline = false;
                 self.paused = false;
-                self.hold_until = None;
+                self.silence_ms = 0;
+                self.silence_frames = 0;
                 self.status(link, *b"STMr", 0)
             }
             Some(b'a') => {
@@ -641,7 +693,9 @@ impl<'a, A: Output> Engine<'a, A> {
         self.timeline = Timeline::default();
         self.format = None;
         self.start_at = None;
-        self.hold_until = None;
+        self.silence_ms = 0;
+        self.silence_frames = 0;
+        self.correction_end = None;
         self.paused = false;
         self.output_paused = false;
         self.wait_for_deadline = false;
@@ -703,7 +757,6 @@ impl<'a, A: Output> Engine<'a, A> {
         if self.paused
             || self.wait_for_deadline
             || self.start_at.is_some_and(|time| time > now)
-            || self.hold_until.is_some_and(|time| time > now)
         {
             return Ok(());
         }
@@ -796,8 +849,32 @@ impl<'a, A: Output> Engine<'a, A> {
                 return Ok(());
             }
             track.sync_skip_ms = 0;
+            self.correction_end = Some(self.timeline.submitted);
         }
         let space = self.output.writable_frames(track.format, queued)?;
+        if self.silence_ms > 0 {
+            self.silence_frames = (u64::from(self.silence_ms) * u64::from(track.format.rate) / 1000) as usize;
+            self.silence_ms = 0;
+        }
+        if self.silence_frames > 0 {
+            let write = self.silence_frames.min(space);
+            if write == 0 {
+                return Ok(());
+            }
+            self.scratch.clear();
+            self.scratch.resize(write * channels, 0);
+            let accepted = self.output.write(&self.scratch)?;
+            if accepted > write {
+                return Err(io::Error::other("output accepted more frames than supplied"));
+            }
+            self.timeline.append_silence(track, accepted);
+            track.rendered += accepted as u64;
+            self.silence_frames -= accepted;
+            if self.silence_frames == 0 {
+                self.correction_end = Some(self.timeline.submitted);
+            }
+            return Ok(());
+        }
         let phase = track.cursor % rate::UNIT;
         let write = rate::frames(track.frames(), space, phase, track.step, track.ended);
         if write == 0 {
@@ -857,6 +934,122 @@ mod tests {
         assert_eq!(timeline.elapsed, 1900);
         assert_eq!(timeline.present(980), [2]);
         assert_eq!(timeline.elapsed, 20);
+    }
+
+    const RATE: usize = 8000;
+
+    /// A device that keeps two seconds queued, like PulseAudio. The test
+    /// moves its clock on, and reads what was heard from what was written.
+    #[derive(Default)]
+    struct Deep {
+        written: Vec<i32>,
+        played: usize,
+    }
+
+    impl Output for Deep {
+        fn configure(&mut self, _: Format) -> io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, samples: &[i32]) -> io::Result<usize> {
+            self.written.extend_from_slice(samples);
+            Ok(samples.len())
+        }
+        fn queued_frames(&mut self) -> io::Result<usize> {
+            Ok(self.written.len() - self.played)
+        }
+        fn writable_frames(&mut self, _: Format, queued: usize) -> io::Result<usize> {
+            Ok((2 * RATE).saturating_sub(queued).min(RATE / 10))
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_config(server: SocketAddr) -> Config {
+        Config { server, address: [2, 0, 0, 0, 0, 1], name: "Test".into(), local_volume: false, host_volume: false }
+    }
+
+    /// Play a stream whose samples count its frames through `Deep`.
+    /// `correct` is sent after 3 s, and again every 0.5 s as an older server
+    /// does. Returns how far the sound moved from where it would have been,
+    /// in ms, once `settle` seconds have passed, and checks that the
+    /// reported position is what was heard.
+    fn shift_after(settle: usize, correct: impl Fn(&mut Engine<Deep>, &mut Link)) -> i64 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut control, _) = listener.accept().unwrap();
+            std::thread::spawn(move || while control.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {});
+            let (mut audio, _) = listener.accept().unwrap();
+            let _ = audio.read(&mut [0; 1024]);
+            let _ = audio.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let ramp: Vec<u8> = (1..=30 * RATE as i32).flat_map(i32::to_le_bytes).collect();
+            let _ = audio.write_all(&ramp);
+        });
+        let config = test_config(address);
+        let route = Route::new(address);
+        let mut link = Link::open(&route, &config, 1).unwrap();
+        let start = Start {
+            codec: wire::Codec::Pcm,
+            format: Format { rate: RATE as u32, channels: 1, bits: 32, little_endian: true },
+            threshold_ms: 0,
+            threshold_frames: RATE,
+            automatic: true,
+            gain: 1.0,
+            address,
+            request: b"GET /stream?player=x&seq=5 HTTP/1.0\r\n\r\n".to_vec(),
+            generation: Some(5),
+        };
+        let mut output = Deep::default();
+        let mut engine = Engine::new(&mut output, route.clone());
+        engine.tracks.push_back(Track::open(1, start, route).unwrap());
+        while engine.output.written.len() < 2 * RATE {
+            engine.tick(&mut link).unwrap();
+        }
+        let end = (3 + settle) * 100;
+        for step in 0..end {
+            if step >= 300 && step % 50 == 0 && step < 300 + 150 {
+                correct(&mut engine, &mut link);
+            }
+            engine.output.played += RATE / 100;
+            engine.tick(&mut link).unwrap();
+            while engine.output.written.len() - engine.output.played < 2 * RATE {
+                engine.tick(&mut link).unwrap();
+            }
+        }
+        assert!(!engine.correcting());
+        let played = engine.output.played;
+        let heard = i64::from(engine.output.written[played - 1]);
+        assert!((heard / 8 - i64::from(engine.timeline.elapsed)).abs() <= 2);
+        assert_eq!(engine.timeline.output_elapsed as usize, played / 8);
+        (heard - played as i64) / 8
+    }
+
+    #[test]
+    fn a_hold_delays_the_sound_through_a_deep_queue() {
+        let shift = shift_after(5, |engine, link| {
+            let mut data = [0; 24];
+            data[0] = b'p';
+            data[14..18].copy_from_slice(&410_u32.to_be_bytes());
+            engine.control(link, &data).unwrap();
+        });
+        assert!((shift + 410).abs() <= 2, "moved {shift} ms");
+    }
+
+    #[test]
+    fn a_catch_up_skips_what_was_asked_through_a_deep_queue() {
+        let shift = shift_after(5, |engine, link| {
+            let mut data = [0; 13];
+            data[..4].copy_from_slice(&5_u32.to_be_bytes());
+            // Still behind until the skip has been heard.
+            let behind = if engine.timeline.elapsed < 5100 { 203 } else { 0 };
+            data[8..12].copy_from_slice(&(engine.timeline.elapsed + behind).to_be_bytes());
+            data[12] = 1;
+            let config = test_config(link.peer().unwrap());
+            engine.message(link, *b"nsyn", &data, &config).unwrap();
+        });
+        assert!((shift - 203).abs() <= 2, "moved {shift} ms");
     }
 }
 
