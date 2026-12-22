@@ -41,6 +41,8 @@ cargo build --release --locked --offline -j 8
 python3 tests/trill.py
 ```
 
+`tests/volume_latency.py` measures how long a volume change takes to be heard through PulseAudio, and how steady the position stays meanwhile. It brings its own PulseAudio and server, and runs in a container; see the top of the file.
+
 ## Codecs
 
 The player receives PCM. Trill can generate it from FLAC, MP3, AAC, ALAC, Ogg Vorbis, WAV and AIFF. A Trill server with FFmpeg can also decode formats such as Opus and WavPack. Trill can resample sources above 48 kHz for this client. The Linux audio service receives PCM in all cases.
