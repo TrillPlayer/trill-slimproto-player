@@ -53,6 +53,15 @@ pub trait Output {
     /// first says which, then on each change, for a host that switches an
     /// amplifier with the player.
     fn power(&mut self, _on: bool) {}
+    /// Set the listening volume at the device, as linear left and right gains,
+    /// so that a change is heard ahead of the queued sound. Called on each
+    /// change, whether or not a format is configured; the backend keeps the
+    /// volume for streams it opens later. A backend with a short queue leaves
+    /// this returning false, and the engine scales the samples instead. The
+    /// answer must stay the same for the life of the output.
+    fn volume(&mut self, _gain: [f64; 2]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -366,7 +375,11 @@ struct Engine<'a, A> {
     wait_for_deadline: bool,
     end_since: Option<Instant>,
     skip_ms: u32,
+    /// The listening volume, as left and right gains.
     gain: [f64; 2],
+    /// The output applies the listening volume, so samples only carry the
+    /// track's own gain, which has to change with the track.
+    device_volume: bool,
     enabled: bool,
     /// The power state last passed to [`Output::power`].
     power_told: Option<bool>,
@@ -397,6 +410,7 @@ impl<'a, A: Output> Engine<'a, A> {
             end_since: None,
             skip_ms: 0,
             gain: [1.0; 2],
+            device_volume: false,
             enabled: true,
             power_told: None,
             scratch: Vec::new(),
@@ -593,9 +607,11 @@ impl<'a, A: Output> Engine<'a, A> {
                 } else {
                     self.gain = [1.0; 2];
                 }
+                self.set_volume()?;
             }
             b"aude" if data.len() >= 2 => {
                 self.enabled = data[1] != 0;
+                self.set_volume()?;
                 if self.power_told != Some(self.enabled) {
                     self.power_told = Some(self.enabled);
                     self.output.power(self.enabled);
@@ -603,6 +619,16 @@ impl<'a, A: Output> Engine<'a, A> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// The listening volume, silent while the player is off.
+    fn listening_gain(&self) -> [f64; 2] {
+        if self.enabled { self.gain } else { [0.0; 2] }
+    }
+
+    fn set_volume(&mut self) -> io::Result<()> {
+        self.device_volume = self.output.volume(self.listening_gain())?;
         Ok(())
     }
 
@@ -814,6 +840,7 @@ impl<'a, A: Output> Engine<'a, A> {
             return Ok(());
         }
         self.sync_recovery = None;
+        let volume = if self.device_volume { [1.0; 2] } else { self.listening_gain() };
         let track = self.tracks.front_mut().expect("ready track exists");
         if self.adaptive.max > 0 && track.input.transfer.resumable.load(Ordering::Relaxed) && !track.ended {
             self.rebuffering |= queued == 0 && track.frames() == 0;
@@ -881,7 +908,7 @@ impl<'a, A: Output> Engine<'a, A> {
             return Ok(());
         }
         self.scratch.clear();
-        let gain = if self.enabled { self.gain.map(|g| g * track.gain) } else { [0.0; 2] };
+        let gain = volume.map(|g| g * track.gain);
         rate::render(track.samples.iter().copied(), channels, phase, track.step, write, gain, &mut self.scratch);
         let accepted = self.output.write(&self.scratch)?;
         if accepted > write {
@@ -944,6 +971,9 @@ mod tests {
     struct Deep {
         written: Vec<i32>,
         played: usize,
+        /// Applies the listening volume itself, and the volumes it was given.
+        own_volume: bool,
+        volumes: Vec<[f64; 2]>,
     }
 
     impl Output for Deep {
@@ -963,18 +993,18 @@ mod tests {
         fn clear(&mut self) -> io::Result<()> {
             Ok(())
         }
+        fn volume(&mut self, gain: [f64; 2]) -> io::Result<bool> {
+            self.volumes.push(gain);
+            Ok(self.own_volume)
+        }
     }
 
     fn test_config(server: SocketAddr) -> Config {
         Config { server, address: [2, 0, 0, 0, 0, 1], name: "Test".into(), local_volume: false, host_volume: false }
     }
 
-    /// Play a stream whose samples count its frames through `Deep`.
-    /// `correct` is sent after 3 s, and again every 0.5 s as an older server
-    /// does. Returns how far the sound moved from where it would have been,
-    /// in ms, once `settle` seconds have passed, and checks that the
-    /// reported position is what was heard.
-    fn shift_after(settle: usize, correct: impl Fn(&mut Engine<Deep>, &mut Link)) -> i64 {
+    /// A stream whose samples count its frames, with a track gain.
+    fn counting_stream(gain: f64) -> (Link, Track, Route) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -987,23 +1017,74 @@ mod tests {
             let ramp: Vec<u8> = (1..=30 * RATE as i32).flat_map(i32::to_le_bytes).collect();
             let _ = audio.write_all(&ramp);
         });
-        let config = test_config(address);
         let route = Route::new(address);
-        let mut link = Link::open(&route, &config, 1).unwrap();
+        let link = Link::open(&route, &test_config(address), 1).unwrap();
         let start = Start {
             codec: wire::Codec::Pcm,
             format: Format { rate: RATE as u32, channels: 1, bits: 32, little_endian: true },
             threshold_ms: 0,
             threshold_frames: RATE,
             automatic: true,
-            gain: 1.0,
+            gain,
             address,
             request: b"GET /stream?player=x&seq=5 HTTP/1.0\r\n\r\n".to_vec(),
             generation: Some(5),
         };
+        (link, Track::open(1, start, route.clone()).unwrap(), route)
+    }
+
+    /// Play a second at volume 0.5, a second at 0.25 and a second switched
+    /// off, with a track gain of 0.5. Returns what the output was given.
+    fn volumes_on(own_volume: bool) -> Deep {
+        let (mut link, track, route) = counting_stream(0.5);
+        let config = test_config(link.peer().unwrap());
+        let mut output = Deep { own_volume, ..Deep::default() };
+        let mut engine = Engine::new(&mut output, route);
+        engine.tracks.push_back(track);
+        for (second, (command, gain)) in [(b"audg", 0x8000_u32), (b"audg", 0x4000), (b"aude", 0)].into_iter().enumerate() {
+            let mut data = [0; 18];
+            if command == b"audg" {
+                data[8] = 1;
+                data[10..14].copy_from_slice(&gain.to_be_bytes());
+                data[14..].copy_from_slice(&gain.to_be_bytes());
+            }
+            engine.message(&mut link, *command, &data, &config).unwrap();
+            while engine.output.written.len() < (second + 1) * RATE {
+                engine.tick(&mut link).unwrap();
+            }
+            engine.output.played = engine.output.written.len();
+        }
+        drop(engine);
+        output
+    }
+
+    #[test]
+    fn a_device_volume_leaves_only_the_track_gain_in_the_samples() {
+        let output = volumes_on(true);
+        assert_eq!(output.volumes, [[0.5; 2], [0.25; 2], [0.0; 2]]);
+        for frame in [999, RATE + 999, 2 * RATE + 999] {
+            assert_eq!(output.written[frame], (frame as i32 + 1) / 2);
+        }
+    }
+
+    #[test]
+    fn without_a_device_volume_the_samples_carry_it() {
+        let output = volumes_on(false);
+        assert_eq!(output.written[999], 1000 / 4);
+        assert_eq!(output.written[RATE + 999], (RATE as i32 + 1000) / 8);
+        assert_eq!(output.written[2 * RATE + 999], 0);
+    }
+
+    /// Play a stream whose samples count its frames through `Deep`.
+    /// `correct` is sent after 3 s, and again every 0.5 s as an older server
+    /// does. Returns how far the sound moved from where it would have been,
+    /// in ms, once `settle` seconds have passed, and checks that the
+    /// reported position is what was heard.
+    fn shift_after(settle: usize, correct: impl Fn(&mut Engine<Deep>, &mut Link)) -> i64 {
+        let (mut link, track, route) = counting_stream(1.0);
         let mut output = Deep::default();
-        let mut engine = Engine::new(&mut output, route.clone());
-        engine.tracks.push_back(Track::open(1, start, route).unwrap());
+        let mut engine = Engine::new(&mut output, route);
+        engine.tracks.push_back(track);
         while engine.output.written.len() < 2 * RATE {
             engine.tick(&mut link).unwrap();
         }

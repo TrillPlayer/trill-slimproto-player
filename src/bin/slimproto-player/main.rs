@@ -211,6 +211,9 @@ impl<O: Output> Output for Powered<O> {
             let _ = command.0.send(on);
         }
     }
+    fn volume(&mut self, gain: [f64; 2]) -> io::Result<bool> {
+        self.output.volume(gain)
+    }
 }
 
 /// Ask the local network for Trill servers for two seconds and print each

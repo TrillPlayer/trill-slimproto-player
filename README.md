@@ -12,6 +12,8 @@ A timed pause (`strm p` with an interval) puts silence into the stream after the
 
 The PulseAudio output asks the audio service to hold two seconds (it may grant less) and starts after one. Positions come from the service's own timing reports, carried forward at the device's rate; libpulse's interpolation is far out for many seconds after a start on cards that take a second of audio at a time. Shared services such as Home Assistant OS's can't keep a shorter request topped up. Pause corks the stream, so it still stops at once. The player prints the buffer it was granted, and every 10 seconds the number of times playback ran dry, if any.
 
+Volume changes, mute and Trill's fades set the volume of the player's own PulseAudio stream, so they are heard ahead of the queued audio, as far as the sound card lets the service rewrite its buffer. Replay gain stays in the samples and changes exactly with the track. The stream's volume in a desktop mixer (or Home Assistant's audio service) follows Trill's, and a level set there lasts until Trill next changes the volume. The sink's own volume is left alone; on a service using flat volumes, where a stream's volume moves the sink's, the player scales the samples instead and changes wait for the queue. Direct ALSA output also scales the samples, with a queue of tens of milliseconds. Other backends can apply the volume by implementing `Output::volume`.
+
 ```sh
 cargo test --locked
 cargo build --release --locked

@@ -47,6 +47,34 @@ struct TimingInfo {
     since_underrun: i64,
 }
 
+/// `pa_channel_map` and `pa_cvolume`: a count, then 32 values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PerChannel {
+    channels: u8,
+    values: [u32; 32],
+}
+
+/// The start of `pa_sink_info`, up to its flags.
+#[repr(C)]
+struct SinkInfo {
+    name: *const c_char,
+    index: u32,
+    description: *const c_char,
+    spec: SampleSpec,
+    map: PerChannel,
+    owner_module: u32,
+    volume: PerChannel,
+    mute: c_int,
+    monitor_source: u32,
+    monitor_source_name: *const c_char,
+    latency: u64,
+    driver: *const c_char,
+    flags: c_int,
+}
+
+type SinkInfoCallback = unsafe extern "C" fn(*mut c_void, *const SinkInfo, c_int, *mut c_void);
+
 #[link(name = "pulse")]
 unsafe extern "C" {
     fn pa_mainloop_new() -> *mut c_void;
@@ -111,12 +139,37 @@ unsafe extern "C" {
         userdata: *mut c_void,
     ) -> *mut c_void;
     fn pa_operation_unref(operation: *mut c_void);
+    fn pa_operation_get_state(operation: *const c_void) -> c_int;
+    fn pa_operation_cancel(operation: *mut c_void);
+    fn pa_sw_volume_from_linear(gain: f64) -> u32;
+    fn pa_stream_get_index(stream: *const c_void) -> u32;
+    fn pa_context_set_sink_input_volume(
+        context: *mut c_void,
+        index: u32,
+        volume: *const PerChannel,
+        callback: *const c_void,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
+    fn pa_context_get_sink_info_by_name(
+        context: *mut c_void,
+        name: *const c_char,
+        callback: SinkInfoCallback,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
 }
 
+/// The audio service remembers a stream's volume under this name. Versions up
+/// to 0.1.10 of the Home Assistant player were called "Trill SlimProto" and
+/// leave the stream's volume as remembered, so sharing their name would make
+/// them start almost silent after a downgrade.
+const APPLICATION: &CStr = c"Trill Player";
 const CONTEXT_READY: c_int = 4;
 const STREAM_READY: c_int = 2;
 const AUTO_TIMING_UPDATE: c_int = 0x0008;
+const RELATIVE_VOLUME: c_int = 0x4_0000;
 const SEEK_RELATIVE: c_int = 0;
+const OPERATION_RUNNING: c_int = 0;
+const SINK_FLAT_VOLUME: c_int = 0x0040;
 const FRAME_SAMPLE_BYTES: usize = size_of::<i32>();
 /// How often to ask the audio server where the stream has got to.
 const TIMING_INTERVAL: Duration = Duration::from_millis(200);
@@ -140,6 +193,22 @@ const UNDERRUN_REPORT: Duration = Duration::from_secs(10);
 unsafe extern "C" fn underflow(_stream: *mut c_void, count: *mut c_void) {
     // The count lives in a Box owned by the Device, which outlives the stream.
     unsafe { &*count.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn sink_flags(_context: *mut c_void, info: *const SinkInfo, _end: c_int, flags: *mut c_void) {
+    if let Some(info) = unsafe { info.as_ref() } {
+        // An Option<c_int> on the stack of the caller, which waits for this.
+        unsafe { *flags.cast::<Option<c_int>>() = Some(info.flags) };
+    }
+}
+
+/// Linear left and right gains on PulseAudio's (cubic) volume scale.
+fn stream_volume(gain: [f64; 2], channels: u8) -> PerChannel {
+    let mut volume = PerChannel { channels, values: [0; 32] };
+    for (value, gain) in volume.values.iter_mut().zip(gain).take(usize::from(channels)) {
+        *value = unsafe { pa_sw_volume_from_linear(gain) };
+    }
+    volume
 }
 
 /// Where the stream is, from the audio server's own reports. Each gives the
@@ -208,6 +277,10 @@ pub struct Device {
     timing_asked: Instant,
     timing_since: Instant,
     corked: bool,
+    /// The listening volume, and whether the stream carries it.
+    gain: [f64; 2],
+    stream_volume: bool,
+    channels: u8,
     underflows: Box<AtomicU32>,
     underflow_report: Instant,
     /// Why playback ran dry, gathered between underrun reports.
@@ -248,11 +321,11 @@ impl Device {
         let context = NonNull::new(unsafe {
             pa_context_new(
                 pa_mainloop_get_api(mainloop.0.as_ptr()),
-                c"Trill SlimProto".as_ptr(),
+                APPLICATION.as_ptr(),
             )
         })
         .ok_or_else(|| io::Error::other("couldn't create PulseAudio context"))?;
-        let device = Self {
+        let mut device = Self {
             mainloop,
             context,
             stream: None,
@@ -268,6 +341,9 @@ impl Device {
             timing_asked: Instant::now(),
             timing_since: Instant::now(),
             corked: false,
+            gain: [1.0; 2],
+            stream_volume: false,
+            channels: 0,
             underflows: Box::new(AtomicU32::new(0)),
             underflow_report: Instant::now(),
             gaps: Gaps::new(),
@@ -279,7 +355,39 @@ impl Device {
         device.wait("connect", CONTEXT_READY, || unsafe {
             pa_context_get_state(context.as_ptr())
         })?;
+        device.stream_volume = device.separate_volumes();
+        if !device.stream_volume {
+            eprintln!("PulseAudio: the volume scales the samples, so changes wait for the queued audio");
+        }
         Ok(device)
+    }
+
+    /// Whether a stream's volume leaves the sink's alone. With PulseAudio's
+    /// flat volumes, turning up a stream turns up the whole sink.
+    fn separate_volumes(&self) -> bool {
+        let sink = self.sink.as_deref().unwrap_or(c"@DEFAULT_SINK@");
+        let mut flags: Option<c_int> = None;
+        let operation = unsafe {
+            pa_context_get_sink_info_by_name(
+                self.context.as_ptr(), sink.as_ptr(), sink_flags, ptr::from_mut(&mut flags).cast(),
+            )
+        };
+        if operation.is_null() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { pa_operation_get_state(operation) } == OPERATION_RUNNING
+            && Instant::now() < deadline && self.pump().is_ok()
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Once cancelled, the callback can't write to `flags` any more.
+        unsafe {
+            pa_operation_cancel(operation);
+            pa_operation_unref(operation);
+        }
+        // `flags` was written through the pointer above.
+        unsafe { ptr::read_volatile(&flags) }.is_some_and(|flags| flags & SINK_FLAT_VOLUME == 0)
     }
 
     fn pump(&self) -> io::Result<()> {
@@ -363,6 +471,7 @@ impl Output for Device {
         .ok_or_else(|| self.error("create playback stream"))?;
         self.stream = Some(stream);
         self.rate = format.rate;
+        self.channels = format.channels;
         self.frame_bytes = usize::from(format.channels) * FRAME_SAMPLE_BYTES;
         let frame_bytes = self.frame_bytes as u32;
         // Leave room for the audio server's processing quantum and resampling.
@@ -374,7 +483,14 @@ impl Output for Device {
             minreq: (self.rate / 50) * frame_bytes,
             fragsize: u32::MAX,
         };
-        let flags = AUTO_TIMING_UPDATE;
+        // Naming the volume also overrides the one the server remembers from
+        // an earlier stream of this player.
+        let volume = stream_volume(self.gain, format.channels);
+        let (flags, volume) = if self.stream_volume {
+            (AUTO_TIMING_UPDATE | RELATIVE_VOLUME, ptr::from_ref(&volume).cast())
+        } else {
+            (AUTO_TIMING_UPDATE, ptr::null())
+        };
         let dest = self.sink.as_ref().map_or(ptr::null(), |sink| sink.as_ptr());
         let stream = stream.as_ptr();
         unsafe {
@@ -385,7 +501,7 @@ impl Output for Device {
             );
         }
         if unsafe {
-            pa_stream_connect_playback(stream, dest, &attr, flags, ptr::null(), ptr::null_mut())
+            pa_stream_connect_playback(stream, dest, &attr, flags, volume, ptr::null_mut())
         } < 0
         {
             return Err(self.error("connect playback stream"));
@@ -427,6 +543,28 @@ impl Output for Device {
         self.cursor = Cursor::default();
         self.gaps.last_write = None;
         self.pump()
+    }
+
+    fn volume(&mut self, gain: [f64; 2]) -> io::Result<bool> {
+        if !self.stream_volume || gain == self.gain {
+            return Ok(self.stream_volume);
+        }
+        self.gain = gain;
+        if self.stream.is_some() {
+            let stream = self.ready_stream()?;
+            let operation = unsafe {
+                pa_context_set_sink_input_volume(
+                    self.context.as_ptr(), pa_stream_get_index(stream),
+                    &stream_volume(gain, self.channels), ptr::null(), ptr::null_mut(),
+                )
+            };
+            if operation.is_null() {
+                return Err(self.error("set the volume"));
+            }
+            unsafe { pa_operation_unref(operation) };
+            self.pump()?;
+        }
+        Ok(true)
     }
 
     fn writable_frames(&mut self, _format: Format, _queued: usize) -> io::Result<usize> {
@@ -553,6 +691,21 @@ impl Output for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_volume_is_as_loud_as_scaled_samples() {
+        #[link(name = "pulse")]
+        unsafe extern "C" {
+            fn pa_sw_volume_to_linear(volume: u32) -> f64;
+        }
+        // Trill's volumes 1 to 100, silence, and a gain above full level.
+        for gain in [0.0, 0.0035, 0.0601, 0.25, 0.5, 1.0, 1.5] {
+            let volume = stream_volume([gain, 0.0], 2);
+            assert!((unsafe { pa_sw_volume_to_linear(volume.values[0]) } - gain).abs() < 1e-4);
+            assert_eq!(volume.values[1], 0);
+        }
+        assert_eq!(stream_volume([1.0; 2], 1).values[..2], [0x10000, 0]);
+    }
 
     #[test]
     fn the_position_follows_the_device_from_its_first_reports() {
