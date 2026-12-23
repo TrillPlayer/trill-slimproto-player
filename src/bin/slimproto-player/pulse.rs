@@ -138,6 +138,11 @@ unsafe extern "C" {
         callback: *const c_void,
         userdata: *mut c_void,
     ) -> *mut c_void;
+    fn pa_stream_trigger(
+        stream: *mut c_void,
+        callback: *const c_void,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
     fn pa_operation_unref(operation: *mut c_void);
     fn pa_operation_get_state(operation: *const c_void) -> c_int;
     fn pa_operation_cancel(operation: *mut c_void);
@@ -180,13 +185,17 @@ const TIMING_INTERVAL: Duration = Duration::from_millis(200);
 ///
 /// The Raspberry Pi I2S output under Home Assistant OS takes about 0.9 s
 /// from each stream at a time (a 1.8 s card buffer in two fragments), so the
-/// stream keeps two seconds, on top of the card's own buffer (no
-/// ADJUST_LATENCY, which would shrink that).
-const TARGET_MS: u32 = 2000;
-/// Audio buffered before playback starts, and again after an underrun: more
-/// than such a card takes at once, or it runs dry on every gulp (Kitchen ran
-/// dry eight times a second with 100 ms, and its position stood still).
-const START_MS: u32 = 1000;
+/// stream keeps three, on top of the card's own buffer (no ADJUST_LATENCY,
+/// which would shrink that).
+const TARGET_MS: u32 = 3200;
+/// Audio buffered before playback starts, and again after an underrun. It has
+/// to be more than such a card takes at once, which is its whole buffer when
+/// it starts. PulseAudio drops as much audio as it was short of, so with one
+/// second here the Kitchen's card lost part of the second second of every
+/// stream. PulseAudio itself keeps a sink's latency to 2 s.
+const START_MS: u32 = 2100;
+/// How often to ask for the end of the audio to be played.
+const FINISH_INTERVAL: Duration = Duration::from_millis(250);
 /// Report underruns at most this often.
 const UNDERRUN_REPORT: Duration = Duration::from_secs(10);
 
@@ -276,6 +285,7 @@ pub struct Device {
     reported: (c_long, c_long),
     timing_asked: Instant,
     timing_since: Instant,
+    finish_asked: Option<Instant>,
     corked: bool,
     /// The listening volume, and whether the stream carries it.
     gain: [f64; 2],
@@ -340,6 +350,7 @@ impl Device {
             reported: (0, 0),
             timing_asked: Instant::now(),
             timing_since: Instant::now(),
+            finish_asked: None,
             corked: false,
             gain: [1.0; 2],
             stream_volume: false,
@@ -672,7 +683,24 @@ impl Output for Device {
         Ok(self.pending)
     }
 
+    fn finish(&mut self) -> io::Result<()> {
+        // With less than START_MS queued, the server would wait for more. It
+        // goes back to waiting if the stream runs dry, so keep asking.
+        if self.corked || self.finish_asked.is_some_and(|at| at.elapsed() < FINISH_INTERVAL) {
+            return Ok(());
+        }
+        self.finish_asked = Some(Instant::now());
+        let stream = self.ready_stream()?;
+        let operation = unsafe { pa_stream_trigger(stream, ptr::null(), ptr::null_mut()) };
+        if operation.is_null() {
+            return Err(self.error("play the last of the audio"));
+        }
+        unsafe { pa_operation_unref(operation) };
+        self.pump()
+    }
+
     fn clear(&mut self) -> io::Result<()> {
+        self.finish_asked = None;
         if let Some(stream) = self.stream.take() {
             unsafe {
                 pa_stream_disconnect(stream.as_ptr());

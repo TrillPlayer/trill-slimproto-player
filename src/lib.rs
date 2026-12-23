@@ -42,6 +42,12 @@ pub trait Output {
     fn writable_frames(&mut self, format: Format, queued: usize) -> io::Result<usize> {
         Ok(((format.rate / 40) as usize).saturating_sub(queued))
     }
+    /// Everything there is to play has been written. A backend that gathers
+    /// audio before it starts must now play what it has, however short.
+    /// Called repeatedly until the queue is empty or more audio comes.
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Discard queued sound and return the device to an empty state.
     fn clear(&mut self) -> io::Result<()>;
     /// Hold or release queued sound. Backends with a long queue implement
@@ -811,7 +817,9 @@ impl<'a, A: Output> Engine<'a, A> {
             if self.tracks.len() > 1 {
                 self.tracks.pop_front();
                 self.skip_ms = 0;
-            } else if queued == 0 {
+            } else if queued > 0 {
+                self.output.finish()?;
+            } else {
                 let since = *self.end_since.get_or_insert(now);
                 if now.duration_since(since) >= Duration::from_millis(150) {
                     self.tracks.pop_front();

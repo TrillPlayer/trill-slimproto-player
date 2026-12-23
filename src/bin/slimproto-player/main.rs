@@ -199,6 +199,10 @@ impl<O: Output> Output for Powered<O> {
     fn writable_frames(&mut self, format: Format, queued: usize) -> io::Result<usize> {
         self.output.writable_frames(format, queued)
     }
+    fn finish(&mut self) -> io::Result<()> {
+        self.output.finish()
+    }
+
     fn clear(&mut self) -> io::Result<()> {
         self.output.clear()
     }
